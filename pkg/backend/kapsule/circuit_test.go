@@ -214,10 +214,45 @@ func TestUnhealthyPools(t *testing.T) {
 		{ID: "deleting-old", Status: k8s.PoolStatusDeleting, UpdatedAt: ago(3 * time.Hour)},
 		{ID: "warning-created-old", Status: k8s.PoolStatusWarning, CreatedAt: ago(time.Hour)},
 	}
-	got := unhealthyPools(pools, now, 15*time.Minute)
+	got := unhealthyPools(pools, nil, now, 15*time.Minute)
 	want := []string{"scaling-old(scaling)", "deleting-old(deleting)", "warning-created-old(warning)"}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("unhealthyPools = %v, want %v", got, want)
+	}
+}
+
+// Pools stuck in deleting whose Instances are gone cost nothing and must
+// not block every reset; upgrading pools are not leaks.
+func TestUnhealthyPools_IgnoresDeadDeletingAndUpgrading(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	old := now.Add(-3 * time.Hour)
+	pools := []*scaleway.KapsulePool{
+		{ID: "deleting-dead", Status: k8s.PoolStatusDeleting, UpdatedAt: old},
+		{ID: "deleting-live", Status: k8s.PoolStatusDeleting, UpdatedAt: old},
+		{ID: "upgrading", Status: k8s.PoolStatusUpgrading, UpdatedAt: old},
+		{ID: "scaling-no-instance", Status: k8s.PoolStatusScaling, UpdatedAt: old},
+	}
+	got := unhealthyPools(pools, map[string]bool{"deleting-live": true}, now, 15*time.Minute)
+	want := []string{"deleting-live(deleting)", "scaling-no-instance(scaling)"}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("unhealthyPools = %v, want %v", got, want)
+	}
+}
+
+func TestCreate_DeadStuckPoolsDoNotBlockCreation(t *testing.T) {
+	old := time.Now().Add(-time.Hour)
+	api := creationErrorAPI()
+	api.listResp = []*scaleway.KapsulePool{
+		{ID: "p1", NodeClaim: "a", Status: k8s.PoolStatusDeleting, UpdatedAt: old},
+		{ID: "p2", NodeClaim: "b", Status: k8s.PoolStatusDeleting, UpdatedAt: old},
+		{ID: "p3", NodeClaim: "c", Status: k8s.PoolStatusDeleting, UpdatedAt: old},
+	}
+	bk := newKapsuleWithQuota(t, api, QuotaConfig{}, mkNodeClass(ceZone))
+	bk.servers = newFakeServers() // every instance already terminated
+	bk.clusterID = "cluster-1"
+	_, _ = bk.Create(context.Background(), mkNCForCreate("nc-1", ceType, ceZone))
+	if api.createPoolCalls != 1 {
+		t.Fatalf("stuck pools without instances must not block creation, got %d CreatePool calls", api.createPoolCalls)
 	}
 }
 

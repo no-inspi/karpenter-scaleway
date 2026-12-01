@@ -153,7 +153,8 @@ pools as soon as one of these happens:
   except a single node `creation_error`;
 - 2 node `creation_error` in a row (a successful Create resets the count);
 - `kapsule.circuitBreaker.maxUnhealthyPools` Karpenter pools stay out of
-  `ready` longer than `unhealthyAfter`;
+  `ready` longer than `unhealthyAfter` (`upgrading` pools, and `deleting`
+  pools whose Instances are already gone, do not count);
 - more than `maxPoolCreations` pools are created within `window`;
 - a launched NodeClaim is deleted without ever registering.
 
@@ -167,8 +168,9 @@ kubectl -n <namespace> get configmap <release>-create-circuit -o yaml   # reason
 kubectl -n <namespace> annotate configmap <release>-create-circuit karpenter.scaleway.com/reset=true
 ```
 
-Pools stuck in `deleting` for longer than `unhealthyAfter` reopen it
-immediately: they have to be removed by Scaleway first.
+Pools stuck in `deleting` that still have a live Instance reopen it
+immediately; the garbage collector terminates those Instances after
+`kapsule.gc.deletingGracePeriod`.
 
 ## RBAC
 

@@ -340,17 +340,47 @@ func (k *Kapsule) circuitPreflight(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("list pools for circuit breaker (creation refused): %w", err)
 	}
-	return k.breaker.Acquire(ctx, unhealthyPools(pools, time.Now(), k.breaker.cfg.UnhealthyAfter))
+	return k.breaker.Acquire(ctx, unhealthyPools(pools, k.poolsWithInstances(ctx), time.Now(), k.breaker.cfg.UnhealthyAfter))
+}
+
+// poolsWithInstances returns the IDs of the pools that still have a live
+// Instance (Kapsule tags them pool=<id>), or nil when that cannot be known
+// (no cluster ID, Instance API error): every deleting pool then counts.
+func (k *Kapsule) poolsWithInstances(ctx context.Context) map[string]bool {
+	if k.clusterID == "" {
+		return nil
+	}
+	servers, err := k.servers.ListServers(ctx, scaleway.KapsuleClusterTagPrefix+k.clusterID, scaleway.TagKarpenterManaged)
+	if err != nil {
+		k.log.Info("listing instances for the circuit breaker failed, counting every deleting pool as unhealthy", "err", err.Error())
+		return nil
+	}
+	out := map[string]bool{}
+	for _, srv := range servers {
+		if id := srv.Tag(scaleway.KapsulePoolTagPrefix); id != "" {
+			out[id] = true
+		}
+	}
+	return out
 }
 
 // unhealthyPools returns the IDs of the pools that have been out of the
 // "ready" status for longer than after. A pool that just started scaling or
-// deleting is normal churn and does not count.
-func unhealthyPools(pools []*scaleway.KapsulePool, now time.Time, after time.Duration) []string {
+// deleting is normal churn and does not count, nor does an "upgrading" pool
+// (its node is being upgraded, not leaked). A pool stuck in "deleting" whose
+// Instances are confirmed gone costs nothing and does not count either:
+// Scaleway may keep it for days and it would otherwise block every reset.
+// withInstances nil means the Instances are unknown.
+func unhealthyPools(pools []*scaleway.KapsulePool, withInstances map[string]bool, now time.Time, after time.Duration) []string {
 	var out []string
 	for _, p := range pools {
-		if p.Status == k8s.PoolStatusReady {
+		switch p.Status {
+		case k8s.PoolStatusReady, k8s.PoolStatusUpgrading:
 			continue
+		case k8s.PoolStatusDeleting:
+			if withInstances != nil && !withInstances[p.ID] {
+				continue
+			}
 		}
 		if p.Since(now) > after {
 			out = append(out, fmt.Sprintf("%s(%s)", p.ID, p.Status))
