@@ -113,7 +113,7 @@ type failingStore struct{ err error }
 func (f failingStore) Load(context.Context) (CircuitState, bool, error) {
 	return CircuitState{}, false, f.err
 }
-func (f failingStore) Save(context.Context, CircuitState) error { return f.err }
+func (f failingStore) Save(context.Context, CircuitState, bool) error { return f.err }
 
 func TestBreaker_UnreadableStateRejects(t *testing.T) {
 	b, _ := newTestBreaker(CircuitConfig{}, failingStore{err: errors.New("apiserver down")})
@@ -361,11 +361,11 @@ type flakyStore struct {
 }
 
 func (f *flakyStore) Load(ctx context.Context) (CircuitState, bool, error) { return f.inner.Load(ctx) }
-func (f *flakyStore) Save(ctx context.Context, s CircuitState) error {
+func (f *flakyStore) Save(ctx context.Context, s CircuitState, consumeReset bool) error {
 	if f.broken {
 		return errors.New("apiserver unavailable")
 	}
-	return f.inner.Save(ctx, s)
+	return f.inner.Save(ctx, s, consumeReset)
 }
 
 // A trip whose ConfigMap write fails must not be lost: it keeps blocking,
@@ -392,5 +392,51 @@ func TestBreaker_TripPersistedAfterSaveFailure(t *testing.T) {
 	restarted, _ := newTestBreaker(CircuitConfig{}, cm)
 	if err := restarted.Acquire(ctx, nil); !IsCircuitOpen(err) {
 		t.Fatalf("the trip must survive a restart once persisted, got %v", err)
+	}
+}
+
+// Review finding: a replica whose closed view is stale (new leader loaded
+// before the old leader persisted a trip) must not erase the trip.
+func TestBreaker_StaleClosedReplicaCannotEraseTrip(t *testing.T) {
+	store := newConfigMapStore(t)
+	ctx := context.Background()
+	newLeader, _ := newTestBreaker(CircuitConfig{}, store)
+	if err := newLeader.Sync(ctx); err != nil || newLeader.IsOpen() {
+		t.Fatalf("precondition: closed, err=%v", err)
+	}
+	oldLeader, _ := newTestBreaker(CircuitConfig{}, store)
+	oldLeader.RecordFailure(ctx, TripCreateFailed, "in-flight Create cancelled at shutdown")
+
+	if err := newLeader.Acquire(ctx, nil); !IsCircuitOpen(err) {
+		t.Fatalf("the new leader must see the persisted trip, got %v", err)
+	}
+	if st, _, _ := store.Load(ctx); !st.Open {
+		t.Fatal("the trip must still be persisted")
+	}
+	// Direct stale write attempt is refused by the store too.
+	if err := store.Save(ctx, CircuitState{}, false); !errors.Is(err, ErrStoredOpen) {
+		t.Fatalf("a closed save over an open state must be refused, got %v", err)
+	}
+}
+
+// Review finding: a save that does not apply the reset (creation_error
+// streak, success) must keep the operator's reset request.
+func TestBreaker_ResetRequestSurvivesOtherSaves(t *testing.T) {
+	store := newConfigMapStore(t)
+	ctx := context.Background()
+	b, _ := newTestBreaker(CircuitConfig{MaxConsecutiveCapacityErrors: 5}, store)
+	b.RecordFailure(ctx, TripCreateFailed, "x")
+
+	cm := getCM(t, store)
+	cm.Annotations = map[string]string{ResetAnnotationKey: "true"}
+	if err := store.writer.Update(ctx, cm); err != nil {
+		t.Fatalf("annotate: %v", err)
+	}
+	b.RecordCapacityError(ctx, "PRO2-S/fr-par-1") // in-flight Create finishing
+	if _, still := getCM(t, store).Annotations[ResetAnnotationKey]; !still {
+		t.Fatal("the reset request must not be dropped by an unrelated save")
+	}
+	if err := b.Acquire(ctx, nil); err != nil {
+		t.Fatalf("the reset must still apply, got %v", err)
 	}
 }

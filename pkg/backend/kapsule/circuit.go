@@ -162,11 +162,21 @@ type CircuitState struct {
 }
 
 // CircuitStore persists the breaker state. Load reports reset=true when an
-// operator asked to close the breaker; the next Save clears that request.
+// operator asked to close the breaker.
+//
+// Save must never turn a stored open state into a closed one unless
+// consumeReset is true (the caller applied the operator's reset): it then
+// returns ErrStoredOpen instead, so a replica with a stale closed view (old
+// leader, restart race) can never erase a trip. Only a Save with
+// consumeReset clears the reset request.
 type CircuitStore interface {
 	Load(ctx context.Context) (state CircuitState, reset bool, err error)
-	Save(ctx context.Context, state CircuitState) error
+	Save(ctx context.Context, state CircuitState, consumeReset bool) error
 }
+
+// ErrStoredOpen is returned by CircuitStore.Save when the stored state is
+// open and the caller tried to persist a closed one without a reset.
+var ErrStoredOpen = errors.New("stored create circuit state is open")
 
 // ErrCircuitOpen is returned by Create while the breaker is open.
 type ErrCircuitOpen struct {
@@ -246,10 +256,16 @@ func (b *Breaker) Acquire(ctx context.Context, unhealthy []string) error {
 		return b.openErrLocked()
 	}
 	b.state.Creations = append(b.state.Creations, now)
-	if err := b.store.Save(ctx, b.state); err != nil {
+	if err := b.store.Save(ctx, b.state, false); err != nil {
 		// Roll back: the creation is not recorded, so it must not happen.
 		b.state.Creations = b.state.Creations[:len(b.state.Creations)-1]
 		circuitRejections.Inc()
+		if errors.Is(err, ErrStoredOpen) {
+			// Another replica tripped it since our load: adopt its state.
+			if lerr := b.loadLocked(ctx); lerr == nil && b.state.Open {
+				return b.openErrLocked()
+			}
+		}
 		return &ErrCircuitOpen{Reason: TripStateUnknown, Detail: "save state: " + err.Error(), Since: now}
 	}
 	return nil
@@ -305,20 +321,27 @@ func (b *Breaker) IsOpen() bool {
 	return b.state.Open
 }
 
+// refreshLocked first persists a pending (dirty) state, then always re-reads
+// the store: the persisted state is the source of truth, so a trip written
+// by another replica (an old leader finishing an in-flight Create) or an
+// operator reset is picked up before every decision.
 func (b *Breaker) refreshLocked(ctx context.Context) error {
 	if b.dirty {
-		if err := b.store.Save(ctx, b.state); err != nil {
+		err := b.store.Save(ctx, b.state, false)
+		switch {
+		case err == nil, errors.Is(err, ErrStoredOpen):
+			// ErrStoredOpen: the store is already open, which is at least
+			// as restrictive; it is loaded below.
+			b.dirty = false
+			b.log.Info("create circuit state persisted after earlier failure", "open", b.state.Open)
+		default:
 			return fmt.Errorf("persist circuit state (still pending): %w", err)
 		}
-		b.dirty = false
-		b.log.Info("create circuit state persisted after earlier failure", "open", b.state.Open)
 	}
-	// While closed, the in-memory state is authoritative (single leader).
-	// While open, or before the first load, re-read the store to pick up a
-	// manual reset.
-	if b.loaded && !b.state.Open {
-		return nil
-	}
+	return b.loadLocked(ctx)
+}
+
+func (b *Breaker) loadLocked(ctx context.Context) error {
 	st, reset, err := b.store.Load(ctx)
 	if err != nil {
 		return fmt.Errorf("load circuit state: %w", err)
@@ -327,7 +350,7 @@ func (b *Breaker) refreshLocked(ctx context.Context) error {
 		b.log.Info("create circuit breaker reset by operator",
 			"previousReason", st.Reason, "openedAt", st.OpenedAt)
 		st = CircuitState{}
-		if err := b.store.Save(ctx, st); err != nil {
+		if err := b.store.Save(ctx, st, true); err != nil {
 			return fmt.Errorf("save circuit state after reset: %w", err)
 		}
 	}
@@ -357,14 +380,22 @@ func (b *Breaker) saveLocked(ctx context.Context) {
 	// Create failed); persisting a trip must not depend on it.
 	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
-	if err := b.store.Save(saveCtx, b.state); err != nil {
+	err := b.store.Save(saveCtx, b.state, false)
+	switch {
+	case err == nil:
+		b.dirty = false
+	case errors.Is(err, ErrStoredOpen):
+		// Our closed view is stale: the store is open. Adopt it.
+		b.dirty = false
+		if lerr := b.loadLocked(saveCtx); lerr != nil {
+			b.log.Error(lerr, "failed to reload create circuit state")
+		}
+	default:
 		// The in-memory state still blocks creations on this replica, and
 		// the next Acquire or Sync retries the write before anything else.
 		b.dirty = true
 		b.log.Error(err, "failed to persist create circuit state, will retry", "open", b.state.Open)
-		return
 	}
-	b.dirty = false
 }
 
 func (b *Breaker) openErrLocked() error {
@@ -402,11 +433,16 @@ func (m *memoryCircuitStore) Load(context.Context) (CircuitState, bool, error) {
 	return m.state, m.reset, nil
 }
 
-func (m *memoryCircuitStore) Save(_ context.Context, s CircuitState) error {
+func (m *memoryCircuitStore) Save(_ context.Context, s CircuitState, consumeReset bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.state.Open && !s.Open && !consumeReset {
+		return ErrStoredOpen
+	}
 	m.state = s
-	m.reset = false
+	if consumeReset {
+		m.reset = false
+	}
 	return nil
 }
 
@@ -461,7 +497,7 @@ func (s *ConfigMapCircuitStore) Load(ctx context.Context) (CircuitState, bool, e
 	return st, reset, nil
 }
 
-func (s *ConfigMapCircuitStore) Save(ctx context.Context, st CircuitState) error {
+func (s *ConfigMapCircuitStore) Save(ctx context.Context, st CircuitState, consumeReset bool) error {
 	raw, err := json.Marshal(st)
 	if err != nil {
 		return err
@@ -490,8 +526,18 @@ func (s *ConfigMapCircuitStore) Save(ctx context.Context, st CircuitState) error
 	if err != nil {
 		return err
 	}
+	if !st.Open && !consumeReset {
+		var stored CircuitState
+		if raw := cm.Data[circuitStateKey]; raw != "" && json.Unmarshal([]byte(raw), &stored) == nil && stored.Open {
+			return ErrStoredOpen
+		}
+	}
 	cm.Data = data
-	delete(cm.Annotations, ResetAnnotationKey)
+	if consumeReset {
+		delete(cm.Annotations, ResetAnnotationKey)
+	}
+	// Update carries the resourceVersion read above: a concurrent write
+	// fails with a conflict instead of being overwritten.
 	return s.writer.Update(ctx, cm)
 }
 
