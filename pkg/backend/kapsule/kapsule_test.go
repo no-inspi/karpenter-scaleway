@@ -362,6 +362,7 @@ func newKapsule(t *testing.T, api scaleway.KapsuleAPI, kc client.Client) *Kapsul
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	bk.servers = newFakeServers()
 	fastCleanup(bk)
 	t.Cleanup(bk.reaper.wait)
 	return bk

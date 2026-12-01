@@ -7,6 +7,7 @@ package kapsule
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -463,5 +464,36 @@ func TestCreate_SetsCapacityAndAllocatable(t *testing.T) {
 	}
 	if a, c := out.Status.Allocatable[corev1.ResourceMemory], out.Status.Capacity[corev1.ResourceMemory]; a.Cmp(c) >= 0 {
 		t.Errorf("allocatable memory %s must be below capacity %s (overhead)", a.String(), c.String())
+	}
+}
+
+// Review finding: a failed Instance listing must not be read as "this pool
+// has no Instance" (the cleanup would report success while it runs).
+func TestCleanup_ListServersFailureIsNotNoInstance(t *testing.T) {
+	api := creationErrorAPI() // pool ready, deleted at once, node without providerID
+	servers := newFakeServers()
+	servers.addTagged(testInstanceID, time.Now(), "kapsule=cluster-1", "pool=pool-failed", "karpenter-managed")
+	servers.listErr = errors.New("503 service unavailable")
+	bk, logs := newCleanupBackend(t, api, servers)
+	bk.reaper.cfg.cleanupTimeout = 100 * time.Millisecond
+
+	_, _ = bk.Create(context.Background(), mkNCForCreate("nc-ce", ceType, ceZone))
+	bk.reaper.wait()
+	if logs.contains("kapsule pool cleaned up") {
+		t.Fatal("cleanup must not report success while the instance listing fails")
+	}
+	if !logs.contains("may be leaked") {
+		t.Fatalf("the give-up must be logged for the GC to take over, got %v", logs.lines)
+	}
+
+	// Once the API answers again, the instance is found and terminated.
+	servers.mu.Lock()
+	servers.listErr = nil
+	servers.mu.Unlock()
+	bk.reaper.cfg.cleanupTimeout = 2 * time.Second
+	bk.reaper.cleanupPool("pool-failed", "nc-ce", "retry")
+	bk.reaper.wait()
+	if servers.isAlive(testInstanceID) {
+		t.Fatal("instance must be terminated once it can be listed")
 	}
 }
