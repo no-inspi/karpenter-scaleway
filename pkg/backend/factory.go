@@ -26,6 +26,10 @@ type SharedOptions struct {
 	K8s scaleway.K8sAPI
 	// KubeClient is the kube-apiserver client. Required for both backends.
 	KubeClient client.Client
+	// APIReader is an uncached kube-apiserver reader, used by the Kapsule
+	// create circuit breaker to read its ConfigMap. Optional: without it the
+	// breaker state is kept in memory only.
+	APIReader client.Reader
 	// ClusterID is the Scaleway-managed cluster UUID.
 	ClusterID string
 	// Pricing is the live per-zone EUR/h price provider. Required for both
@@ -45,6 +49,7 @@ func New(kind Kind, opts SharedOptions) (Backend, error) {
 			KubeClient: opts.KubeClient,
 			Pricing:    opts.Pricing,
 			Quota:      kapsule.LoadQuotaConfig(opts.Log),
+			Breaker:    newKapsuleBreaker(opts),
 			Log:        opts.Log,
 		})
 	case KindKosmos:
@@ -59,6 +64,14 @@ func New(kind Kind, opts SharedOptions) (Backend, error) {
 	default:
 		return nil, fmt.Errorf("unknown backend kind %q", kind)
 	}
+}
+
+func newKapsuleBreaker(opts SharedOptions) *kapsule.Breaker {
+	store := kapsule.CircuitStoreFromEnv(opts.APIReader, opts.KubeClient)
+	if store == nil {
+		opts.Log.Info("create circuit breaker state kept in memory only (POD_NAMESPACE or API reader missing): a restart closes it")
+	}
+	return kapsule.NewBreaker(kapsule.LoadCircuitConfig(opts.Log), store, opts.Log.WithName("circuit"))
 }
 
 // MustNew is the panic-on-error variant of New, useful at boot when an

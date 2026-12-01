@@ -51,3 +51,11 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- $tag := default .Chart.AppVersion .Values.image.tag -}}
 {{- printf "%s:%s" .Values.image.repository $tag -}}
 {{- end -}}
+
+{{/*
+ConfigMap holding the create circuit breaker state. Created and owned by the
+controller, not by Helm, so an upgrade never resets an open breaker.
+*/}}
+{{- define "karpenter-scaleway.circuitConfigMapName" -}}
+{{- printf "%s-create-circuit" (include "karpenter-scaleway.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}

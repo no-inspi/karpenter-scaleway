@@ -98,7 +98,7 @@ func main() {
 
 	priceProvider := pricing.NewProvider(pricing.NewScalewayAPI(scwClient), &logger)
 
-	bk, err := buildBackend(kind, cfg, scwClient, k8sAPI, op.GetClient(), priceProvider, logger)
+	bk, err := buildBackend(kind, cfg, scwClient, k8sAPI, op.GetClient(), op.Manager.GetAPIReader(), priceProvider, logger)
 	if err != nil {
 		logger.Error(err, "building backend")
 		os.Exit(1)
@@ -170,13 +170,14 @@ func resolveBackend(ctx context.Context, force string, k8sAPI scaleway.K8sAPI, c
 }
 
 // buildBackend constructs the right Scaleway client and Backend for kind.
-func buildBackend(kind backend.Kind, cfg config, scwClient *scw.Client, k8sAPI scaleway.K8sAPI, kc client.Client, prices *pricing.Provider, logger logr.Logger) (backend.Backend, error) {
+func buildBackend(kind backend.Kind, cfg config, scwClient *scw.Client, k8sAPI scaleway.K8sAPI, kc client.Client, apiReader client.Reader, prices *pricing.Provider, logger logr.Logger) (backend.Backend, error) {
 	switch kind {
 	case backend.KindKapsule:
 		kapsuleClient := scaleway.NewKapsuleClient(scwClient, cfg.region, cfg.clusterID)
 		return backend.New(kind, backend.SharedOptions{
 			Kapsule:    kapsuleClient,
 			KubeClient: kc,
+			APIReader:  apiReader,
 			ClusterID:  cfg.clusterID,
 			Pricing:    prices,
 			Log:        logger.WithName("kapsule"),

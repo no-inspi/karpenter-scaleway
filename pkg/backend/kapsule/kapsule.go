@@ -17,6 +17,7 @@ import (
 	"github.com/no-inspi/karpenter-scaleway/pkg/scaleway"
 
 	"github.com/go-logr/logr"
+	k8s "github.com/scaleway/scaleway-sdk-go/api/k8s/v1"
 	"github.com/scaleway/scaleway-sdk-go/scw"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -50,7 +51,10 @@ type Options struct {
 	KubeClient client.Client
 	Pricing    *pricing.Provider
 	Quota      QuotaConfig
-	Log        logr.Logger
+	// Breaker stops pool creation after a failure. Nil gets an in-memory
+	// breaker with the default thresholds.
+	Breaker *Breaker
+	Log     logr.Logger
 }
 
 // Kapsule is the backend.Backend implementation for Scaleway Kapsule
@@ -60,6 +64,7 @@ type Kapsule struct {
 	kubeClient client.Client
 	pricing    *pricing.Provider
 	quota      QuotaConfig
+	breaker    *Breaker
 	log        logr.Logger
 
 	unavailable *unavailableOfferings
@@ -93,11 +98,16 @@ func New(opts Options) (*Kapsule, error) {
 	if q.Threshold >= q.Limit {
 		q.Threshold = q.Limit - 1
 	}
+	breaker := opts.Breaker
+	if breaker == nil {
+		breaker = NewBreaker(CircuitConfig{}, nil, opts.Log)
+	}
 	return &Kapsule{
 		kapsule:    opts.Kapsule,
 		kubeClient: opts.KubeClient,
 		pricing:    opts.Pricing,
 		quota:      q,
+		breaker:    breaker,
 		log:        opts.Log,
 
 		unavailable: newUnavailableOfferings(),
@@ -263,7 +273,39 @@ func (k *Kapsule) preflight(ctx context.Context, nc *karpv1.NodeClaim) (string, 
 	if err := k.quotaPreflight(ctx); err != nil {
 		return zone, "", nil, err
 	}
+	if err := k.circuitPreflight(ctx); err != nil {
+		return zone, "", nil, err
+	}
 	return zone, instanceType, nodeClass, nil
+}
+
+// circuitPreflight is the last gate before CreatePool: it lists the
+// karpenter-managed pools to count the unhealthy ones and asks the breaker
+// for permission, which also records the creation for the rate cap. A failed
+// ListPools rejects the creation: without the pool states the breaker cannot
+// tell whether a loop is already running.
+func (k *Kapsule) circuitPreflight(ctx context.Context) error {
+	pools, err := k.kapsule.ListPools(ctx)
+	if err != nil {
+		return fmt.Errorf("list pools for circuit breaker (creation refused): %w", err)
+	}
+	return k.breaker.Acquire(ctx, unhealthyPools(pools, time.Now(), k.breaker.cfg.UnhealthyAfter))
+}
+
+// unhealthyPools returns the IDs of the pools that have been out of the
+// "ready" status for longer than after. A pool that just started scaling or
+// deleting is normal churn and does not count.
+func unhealthyPools(pools []*scaleway.KapsulePool, now time.Time, after time.Duration) []string {
+	var out []string
+	for _, p := range pools {
+		if p.Status == k8s.PoolStatusReady {
+			continue
+		}
+		if p.Since(now) > after {
+			out = append(out, fmt.Sprintf("%s(%s)", p.ID, p.Status))
+		}
+	}
+	return out
 }
 
 // quotaPreflight observes the cluster-wide pool count, refreshes the
@@ -301,14 +343,23 @@ func (k *Kapsule) createInZone(ctx context.Context, nc *karpv1.NodeClaim, zone s
 		RootVolumeSizeGB: nodeClass.Spec.RootVolumeSizeGB,
 	})
 	if err != nil {
+		// Whatever the cause, a failed CreatePool stops further creations:
+		// a 5xx or a timeout may still have created the pool server-side.
+		k.breaker.RecordFailure(ctx, TripCreateFailed, fmt.Sprintf("CreatePool for NodeClaim %s (%s in %s): %v", nc.Name, instanceType, zone, err))
 		return nil, fmt.Errorf("kapsule create pool: %w", err)
 	}
 
 	created := false
+	capacityError := false
 	defer func() {
-		if !created {
-			k.deleteFailedPool(nc.Name, pool.ID)
+		if created {
+			k.breaker.RecordSuccess(ctx)
+			return
 		}
+		if !capacityError {
+			k.breaker.RecordFailure(ctx, TripCreateFailed, fmt.Sprintf("NodeClaim %s, pool %s (%s in %s) did not become usable", nc.Name, pool.ID, instanceType, zone))
+		}
+		k.deleteFailedPool(nc.Name, pool.ID)
 	}()
 
 	// CreatePool is idempotent: on a name conflict it returns the pool an
@@ -337,6 +388,8 @@ func (k *Kapsule) createInZone(ctx context.Context, nc *karpv1.NodeClaim, zone s
 		// delete the NodeClaim and relaunch on another type or zone instead
 		// of retrying the same one.
 		k.unavailable.MarkUnavailable(instanceType, zone)
+		capacityError = true
+		k.breaker.RecordCapacityError(ctx, instanceType+"/"+zone)
 		k.log.Info("kapsule node creation_error, marking offering unavailable",
 			"nodeclaim", nc.Name, "pool", pool.ID, "instanceType", instanceType, "zone", zone,
 			"ttl", unavailableOfferingTTL)
@@ -410,6 +463,7 @@ func (k *Kapsule) deleteFailedPool(ncName, poolID string) {
 // terminates the underlying instance. Per the Karpenter contract Delete
 // returns NodeClaimNotFoundError once the pool is confirmed gone.
 func (k *Kapsule) Delete(ctx context.Context, nc *karpv1.NodeClaim) error {
+	k.recordUnregisteredDeletion(ctx, nc)
 	poolID := nc.Annotations[PoolIDAnnotationKey]
 	if poolID == "" {
 		// Fallback: scan pools for the nodeclaim=<name> tag.
@@ -434,6 +488,17 @@ func (k *Kapsule) Delete(ctx context.Context, nc *karpv1.NodeClaim) error {
 	}
 	k.log.Info("delete: pool removed", "nodeclaim", nc.Name, "pool", poolID)
 	return karpcp.NewNodeClaimNotFoundError(fmt.Errorf("pool %s deleted", poolID))
+}
+
+// recordUnregisteredDeletion trips the breaker when a NodeClaim that was
+// launched (it has a ProviderID, so an instance was billed) is deleted
+// without ever registering: in practice Karpenter's registration timeout,
+// i.e. a node that booted but never joined the cluster.
+func (k *Kapsule) recordUnregisteredDeletion(ctx context.Context, nc *karpv1.NodeClaim) {
+	if nc.Status.ProviderID == "" || nc.StatusConditions().Get(karpv1.ConditionTypeRegistered).IsTrue() {
+		return
+	}
+	k.breaker.RecordFailure(ctx, TripNotRegistered, fmt.Sprintf("NodeClaim %s (providerID %s) deleted without ever registering", nc.Name, nc.Status.ProviderID))
 }
 
 // Get finds the NodeClaim for a given providerID by scanning karpenter-managed
