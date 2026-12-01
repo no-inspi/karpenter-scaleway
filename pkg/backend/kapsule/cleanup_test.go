@@ -242,6 +242,9 @@ func TestReaper_DeduplicatesPerPool(t *testing.T) {
 	api := timeoutAPI()
 	bk, _ := newCleanupBackend(t, api, newFakeServers(testInstanceID))
 	bk.reaper.cfg.stableTimeout = time.Minute
+	// The pool exists and is still scaling, so the first cleanup keeps
+	// running until the test lets it finish.
+	api.setPool(&scaleway.KapsulePool{ID: "pool-slow", Status: k8s.PoolStatusScaling})
 	if !bk.reaper.cleanupPool("pool-slow", "nc", "test") {
 		t.Fatal("first cleanup must start")
 	}
