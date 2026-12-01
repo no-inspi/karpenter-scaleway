@@ -30,7 +30,9 @@ type KapsuleAPI interface {
 	DeletePool(ctx context.Context, poolID string) error
 	// GetPool returns an error wrapping ErrPoolNotFound once the pool is gone.
 	GetPool(ctx context.Context, poolID string) (*KapsulePool, error)
-	WaitForNodeReady(ctx context.Context, poolID string, timeout time.Duration) (*KapsuleNode, error)
+	// WaitForNodeLaunched returns the pool's node once it has a providerID
+	// (an Instance exists), without waiting for it to be Ready.
+	WaitForNodeLaunched(ctx context.Context, poolID string, timeout time.Duration) (*KapsuleNode, error)
 	ListPools(ctx context.Context) ([]*KapsulePool, error)
 	ListNodesForPool(ctx context.Context, poolID string) ([]*KapsuleNode, error)
 	CountPools(ctx context.Context) (total, karpenterManaged int, err error)

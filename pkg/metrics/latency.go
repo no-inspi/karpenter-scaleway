@@ -4,8 +4,11 @@
 //
 // Phases :
 //
-//	A — Scaleway pure : T0 just before instance.CreateServer, T1 when the
-//	    Node corresponding to the new Instance reaches Ready=True.
+//	A — Scaleway pure : T0 just before the Scaleway create call (Kosmos
+//	    CreateServer, Kapsule CreatePool), T1 when the provider hands the
+//	    NodeClaim back. Kosmos: the Node is Ready. Kapsule: the Instance
+//	    exists (providerID known); node readiness is left to Karpenter's
+//	    registration phase.
 //	B — Provider total : T0 at the entry of CloudProvider.Create(), T1 when
 //	    Karpenter sees the NodeClaim go Ready=True.
 package metrics

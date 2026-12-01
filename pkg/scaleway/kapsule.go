@@ -184,7 +184,7 @@ func isInvalidArgumentName(err error) bool {
 	return false
 }
 
-// ErrNodeCreationError is returned (wrapped) by WaitForNodeReady when the
+// ErrNodeCreationError is returned (wrapped) by WaitForNodeLaunched when the
 // pool's node reaches the terminal Scaleway status "creation_error". Callers
 // match it with errors.Is to fail fast instead of burning the full timeout.
 //
@@ -195,25 +195,25 @@ func isInvalidArgumentName(err error) bool {
 // safe: the offering is only masked for a few minutes.
 var ErrNodeCreationError = errors.New("kapsule node reached status creation_error")
 
-// defaultNodePollInterval is how often WaitForNodeReady polls the pool's
+// defaultNodePollInterval is how often WaitForNodeLaunched polls the pool's
 // nodes. Matches the SDK's default WaitFor* retry interval.
 const defaultNodePollInterval = 5 * time.Second
 
-// WaitForNodeReady waits until the pool's single node reaches NodeStatusReady.
+// WaitForNodeLaunched waits until the pool's single node is backed by an
+// Instance, i.e. Scaleway reports its providerID, and returns it. It does
+// not wait for the node to be Ready: like the AWS and Azure providers, the
+// NodeClaim is launched as soon as the machine exists, and Karpenter's
+// registration timeout (15 min) covers a slow boot. A node already Ready is
+// returned even without a providerID.
 //
-// It polls ListNodes for the pool rather than chaining the SDK's WaitForPool
-// and WaitForNode: when Scaleway fails to provision the instance the node
-// lands in "creation_error" while the pool can stay "scaling", so
-// WaitForPool would block until the timeout. Polling the node directly lets
+// It polls ListNodes for the pool rather than the SDK's WaitForPool: when
+// Scaleway fails to provision the instance the node lands in
+// "creation_error" while the pool can stay "scaling". Polling the node lets
 // us return ErrNodeCreationError as soon as Scaleway gives up.
-//
-// Readiness is judged on the node only; the pool status is no longer
-// checked. That is acceptable because Karpenter pools have exactly one node,
-// so a Ready node means the pool has finished scaling for our purposes.
 //
 // Retryable ListNodes failures (429, 5xx, network — see IsRetryable) are
 // logged and polling continues until the timeout; any other error aborts.
-func (c *KapsuleClient) WaitForNodeReady(ctx context.Context, poolID string, timeout time.Duration) (*KapsuleNode, error) {
+func (c *KapsuleClient) WaitForNodeLaunched(ctx context.Context, poolID string, timeout time.Duration) (*KapsuleNode, error) {
 	interval := c.nodePollInterval
 	if interval <= 0 {
 		interval = defaultNodePollInterval
@@ -234,13 +234,13 @@ func (c *KapsuleClient) WaitForNodeReady(ctx context.Context, poolID string, tim
 			lastStatus = "list nodes error: " + err.Error()
 		}
 		for _, n := range nodes {
-			switch n.Status {
-			case k8s.NodeStatusCreationError:
+			switch {
+			case n.Status == k8s.NodeStatusCreationError:
 				return nil, fmt.Errorf("node %s in pool %s: %w", n.ID, poolID, ErrNodeCreationError)
-			case k8s.NodeStatusReady:
+			case n.Status == k8s.NodeStatusReady, n.ProviderID != "":
 				return n, nil
 			}
-			lastStatus = fmt.Sprintf("node %s status %s", n.ID, n.Status)
+			lastStatus = fmt.Sprintf("node %s status %s, no providerID yet", n.ID, n.Status)
 		}
 		select {
 		case <-ctx.Done():

@@ -35,8 +35,34 @@ const (
 
 	backendName = "kapsule"
 
-	createTimeout = 4 * time.Minute
+	// defaultCreateTimeout bounds how long Create waits for the pool's node
+	// to get an Instance (providerID). Override with KAPSULE_CREATE_TIMEOUT.
+	defaultCreateTimeout = 3 * time.Minute
+	// maxCreateTimeout keeps Create well under Karpenter's launch timeout
+	// (5 min from NodeClaim creation, checked once Create returns): past it
+	// Karpenter deletes the NodeClaim and starts over with a new one.
+	maxCreateTimeout = 4 * time.Minute
+
+	envCreateTimeout = "KAPSULE_CREATE_TIMEOUT"
 )
+
+// LoadCreateTimeout reads KAPSULE_CREATE_TIMEOUT (Go duration). Unset or
+// invalid gives the default; values above maxCreateTimeout are clamped.
+func LoadCreateTimeout(log logr.Logger) time.Duration {
+	return clampCreateTimeout(log, readDuration(log, envCreateTimeout))
+}
+
+func clampCreateTimeout(log logr.Logger, d time.Duration) time.Duration {
+	if d <= 0 {
+		return defaultCreateTimeout
+	}
+	if d > maxCreateTimeout {
+		log.Info("KAPSULE_CREATE_TIMEOUT above the safe maximum (Karpenter launch timeout is 5m), clamping",
+			"requested", d, "clamped", maxCreateTimeout)
+		return maxCreateTimeout
+	}
+	return d
+}
 
 // Options bundles dependencies for New.
 type Options struct {
@@ -47,6 +73,9 @@ type Options struct {
 	KubeClient client.Client
 	Pricing    *pricing.Provider
 	Quota      QuotaConfig
+	// CreateTimeout bounds the wait for the node's Instance in Create.
+	// Zero gives defaultCreateTimeout; capped at maxCreateTimeout.
+	CreateTimeout time.Duration
 	// Breaker stops pool creation after a failure. Nil gets an in-memory
 	// breaker with the default thresholds.
 	Breaker *Breaker
@@ -62,7 +91,9 @@ type Kapsule struct {
 	pricing    *pricing.Provider
 	quota      QuotaConfig
 	breaker    *Breaker
-	log        logr.Logger
+
+	createTimeout time.Duration
+	log           logr.Logger
 
 	unavailable *unavailableOfferings
 	reaper      *reaper
@@ -106,7 +137,9 @@ func New(opts Options) (*Kapsule, error) {
 		pricing:    opts.Pricing,
 		quota:      q,
 		breaker:    breaker,
-		log:        opts.Log,
+
+		createTimeout: clampCreateTimeout(opts.Log, opts.CreateTimeout),
+		log:           opts.Log,
 
 		unavailable: newUnavailableOfferings(),
 	}
@@ -217,8 +250,12 @@ func (k *Kapsule) Healthcheck(ctx context.Context) error {
 	return err
 }
 
-// Create provisions a Kapsule node pool of size 1, waits for the matching
-// node to reach Scaleway NodeStatusReady, and returns the hydrated NodeClaim.
+// Create provisions a Kapsule node pool of size 1, waits until Scaleway has
+// created the node's Instance (providerID known) and returns the hydrated
+// NodeClaim. It does not wait for the node to be Ready: that is Karpenter's
+// registration phase (15 min timeout), and a node that never registers is
+// removed through Delete. Waiting for Ready here used to push Create past
+// Karpenter's 5 min launch timeout on slow boots.
 //
 // Kapsule pools manage instance image, kubelet config and TLS bootstrap
 // internally — the backend only needs the InstanceType, pool tags and the
@@ -388,7 +425,7 @@ func (k *Kapsule) createInZone(ctx context.Context, nc *karpv1.NodeClaim, zone s
 		instanceType, zone = pool.NodeType, string(pool.Zone)
 	}
 
-	node, err := k.kapsule.WaitForNodeReady(ctx, pool.ID, createTimeout)
+	node, err := k.kapsule.WaitForNodeLaunched(ctx, pool.ID, k.createTimeout)
 	if errors.Is(err, scaleway.ErrNodeCreationError) {
 		// Scaleway could not provision the instance — assumed to be a
 		// capacity shortage, see scaleway.ErrNodeCreationError.
@@ -405,8 +442,10 @@ func (k *Kapsule) createInZone(ctx context.Context, nc *karpv1.NodeClaim, zone s
 		return nil, karpcp.NewInsufficientCapacityError(fmt.Errorf("pool %s (%s in %s): %w", pool.ID, instanceType, zone, err))
 	}
 	if err != nil {
-		return nil, fmt.Errorf("wait for node in pool %s: %w", pool.ID, err)
+		return nil, fmt.Errorf("wait for node instance in pool %s (timeout %s): %w", pool.ID, k.createTimeout, err)
 	}
+	// A/T1 now marks the Instance being known (providerID), not the node
+	// being Ready; Karpenter's own metrics cover registration.
 	metrics.Mark(k.log, "A", "T1", nc.Name)
 
 	created = true
@@ -424,6 +463,18 @@ func (k *Kapsule) createInZone(ctx context.Context, nc *karpv1.NodeClaim, zone s
 	out.Labels[corev1.LabelInstanceTypeStable] = instanceType
 	out.Labels[corev1.LabelTopologyZone] = zone
 	out.Labels[karpv1.CapacityTypeLabelKey] = karpv1.CapacityTypeOnDemand
+	// Create returns before the Node exists: until it registers, Karpenter
+	// sizes the in-flight node from these. Left empty, the scheduler would
+	// see a node with no room and launch yet another NodeClaim (another
+	// pool) for the same pending pods. Same values as GetInstanceTypes.
+	if it := instancetype.Lookup(instanceType); it != nil {
+		instancetype.ApplyRootVolume([]*karpcp.InstanceType{it}, nodeClass.Spec.RootVolumeSizeGB)
+		out.Status.Capacity = nonZero(it.Capacity)
+		out.Status.Allocatable = nonZero(it.Allocatable())
+	} else {
+		k.log.Error(fmt.Errorf("instance type %s not in catalog", instanceType),
+			"launched NodeClaim without capacity: Karpenter may over-provision until the node registers", "nodeclaim", nc.Name)
+	}
 
 	metrics.Mark(k.log, "B", "T1", nc.Name)
 	k.log.Info("created NodeClaim",
@@ -657,6 +708,18 @@ func kapsuleNodeToNodeClaim(pool *scaleway.KapsulePool, node *scaleway.KapsuleNo
 		nc.Status.NodeName = node.Name
 	}
 	return nc
+}
+
+// nonZero drops zero quantities, like the AWS provider does for the
+// NodeClaim it returns.
+func nonZero(rl corev1.ResourceList) corev1.ResourceList {
+	out := corev1.ResourceList{}
+	for name, q := range rl {
+		if !q.IsZero() {
+			out[name] = q
+		}
+	}
+	return out
 }
 
 func flattenTags(tags map[string]string) []string {

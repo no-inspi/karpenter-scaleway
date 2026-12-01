@@ -49,7 +49,7 @@ import (
 // The fakeKapsule.createPoolFn reproduces the same recovery logic as
 // pkg/scaleway.KapsuleClient.CreatePool: on name-conflict it falls back to
 // ListPools and returns the orphaned pool. This ensures the full backend path
-// (pool-id annotation, WaitForNodeReady, providerID) is exercised for the
+// (pool-id annotation, WaitForNodeLaunched, providerID) is exercised for the
 // recovered case.
 func TestCreate_IdempotentOnNameConflict(t *testing.T) {
 	const (
@@ -107,10 +107,10 @@ func TestCreate_IdempotentOnNameConflict(t *testing.T) {
 			return nil, nameConflict
 		},
 
-		// WaitForNodeReady returns a ready node for the orphaned pool.
+		// WaitForNodeLaunched returns a ready node for the orphaned pool.
 		waitForNodeFn: func(_ context.Context, poolID string, _ time.Duration) (*scaleway.KapsuleNode, error) {
 			if poolID != orphanedPoolID {
-				t.Errorf("WaitForNodeReady called with unexpected poolID %q, want %q", poolID, orphanedPoolID)
+				t.Errorf("WaitForNodeLaunched called with unexpected poolID %q, want %q", poolID, orphanedPoolID)
 			}
 			return &scaleway.KapsuleNode{
 				ID:         "node-uuid",

@@ -54,6 +54,16 @@ func All() []*cloudprovider.InstanceType {
 	return hydrate(load())
 }
 
+// Lookup returns the catalog entry for name hydrated as a fresh Karpenter
+// InstanceType (safe to modify), or nil when the type is unknown.
+func Lookup(name string) *cloudprovider.InstanceType {
+	t := findFullEntry(load(), name)
+	if t == nil {
+		return nil
+	}
+	return hydrateOne(t)
+}
+
 // Default node-level reservations applied to every instance type. Karpenter
 // computes Allocatable = Capacity - Overhead, so a zero overhead inflates
 // the schedulable surface and risks tight-limit workloads being evicted
