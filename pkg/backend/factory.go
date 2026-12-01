@@ -54,6 +54,8 @@ func New(kind Kind, opts SharedOptions) (Backend, error) {
 			Pricing:       opts.Pricing,
 			Quota:         kapsule.LoadQuotaConfig(opts.Log),
 			CreateTimeout: kapsule.LoadCreateTimeout(opts.Log),
+			GC:            kapsule.LoadGCConfig(opts.Log),
+			ClusterID:     opts.ClusterID,
 			Breaker:       newKapsuleBreaker(opts),
 			Log:           opts.Log,
 		})

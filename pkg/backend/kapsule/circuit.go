@@ -197,6 +197,11 @@ type Breaker struct {
 	mu     sync.Mutex
 	loaded bool
 	state  CircuitState
+	// dirty is set while the in-memory state could not be persisted. It is
+	// retried before anything else, and never overwritten by a reload, so a
+	// trip is not lost if the controller restarts before the ConfigMap
+	// write succeeds.
+	dirty bool
 }
 
 // NewBreaker returns a breaker backed by store. A nil store keeps the state
@@ -283,6 +288,16 @@ func (b *Breaker) RecordFailure(ctx context.Context, reason, detail string) {
 	b.tripLocked(ctx, reason, detail)
 }
 
+// Sync loads the persisted state (picking up a manual reset) and refreshes
+// the circuit_open gauge without waiting for a Create. The leader calls it
+// on every garbage collector pass, so after a restart or leader change the
+// alert reflects an open breaker even when no pod is pending.
+func (b *Breaker) Sync(ctx context.Context) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.refreshLocked(ctx)
+}
+
 // IsOpen reports the in-memory state (no store round-trip).
 func (b *Breaker) IsOpen() bool {
 	b.mu.Lock()
@@ -291,6 +306,13 @@ func (b *Breaker) IsOpen() bool {
 }
 
 func (b *Breaker) refreshLocked(ctx context.Context) error {
+	if b.dirty {
+		if err := b.store.Save(ctx, b.state); err != nil {
+			return fmt.Errorf("persist circuit state (still pending): %w", err)
+		}
+		b.dirty = false
+		b.log.Info("create circuit state persisted after earlier failure", "open", b.state.Open)
+	}
 	// While closed, the in-memory state is authoritative (single leader).
 	// While open, or before the first load, re-read the store to pick up a
 	// manual reset.
@@ -336,9 +358,13 @@ func (b *Breaker) saveLocked(ctx context.Context) {
 	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	if err := b.store.Save(saveCtx, b.state); err != nil {
-		// The in-memory state still blocks creations on this replica.
-		b.log.Error(err, "failed to persist create circuit state", "open", b.state.Open)
+		// The in-memory state still blocks creations on this replica, and
+		// the next Acquire or Sync retries the write before anything else.
+		b.dirty = true
+		b.log.Error(err, "failed to persist create circuit state, will retry", "open", b.state.Open)
+		return
 	}
+	b.dirty = false
 }
 
 func (b *Breaker) openErrLocked() error {

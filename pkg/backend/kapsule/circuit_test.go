@@ -10,6 +10,7 @@ import (
 	"github.com/no-inspi/karpenter-scaleway/pkg/scaleway"
 
 	"github.com/go-logr/logr"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	k8s "github.com/scaleway/scaleway-sdk-go/api/k8s/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -333,5 +334,63 @@ func TestDelete_RegisteredNodeClaimDoesNotTrip(t *testing.T) {
 	_ = bk.Delete(context.Background(), nc)
 	if bk.breaker.IsOpen() {
 		t.Fatal("normal deletion of a registered NodeClaim must not trip")
+	}
+}
+
+// After a restart, the leader exposes an open breaker without waiting for a
+// Create, so the alert does not resolve while creation is still stopped.
+func TestBreaker_SyncExposesPersistedOpenState(t *testing.T) {
+	store := newConfigMapStore(t)
+	b1, _ := newTestBreaker(CircuitConfig{}, store)
+	b1.RecordFailure(context.Background(), TripCreateFailed, "x")
+	setCircuitGauge(false) // new process: gauge starts at 0
+
+	b2, _ := newTestBreaker(CircuitConfig{}, store)
+	if err := b2.Sync(context.Background()); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	if !b2.IsOpen() || testutil.ToFloat64(circuitOpen) != 1 {
+		t.Fatalf("Sync must load the open state and set the gauge, open=%v gauge=%v", b2.IsOpen(), testutil.ToFloat64(circuitOpen))
+	}
+}
+
+// flakyStore fails every Save while broken is true.
+type flakyStore struct {
+	inner  CircuitStore
+	broken bool
+}
+
+func (f *flakyStore) Load(ctx context.Context) (CircuitState, bool, error) { return f.inner.Load(ctx) }
+func (f *flakyStore) Save(ctx context.Context, s CircuitState) error {
+	if f.broken {
+		return errors.New("apiserver unavailable")
+	}
+	return f.inner.Save(ctx, s)
+}
+
+// A trip whose ConfigMap write fails must not be lost: it keeps blocking,
+// is retried, and once persisted survives a restart.
+func TestBreaker_TripPersistedAfterSaveFailure(t *testing.T) {
+	cm := newConfigMapStore(t)
+	store := &flakyStore{inner: cm}
+	b, _ := newTestBreaker(CircuitConfig{}, store)
+	ctx := context.Background()
+	if err := b.Acquire(ctx, nil); err != nil {
+		t.Fatalf("precondition: %v", err)
+	}
+
+	store.broken = true
+	b.RecordFailure(ctx, TripCreateFailed, "pool p-1 never became ready")
+	if err := b.Acquire(ctx, nil); !IsCircuitOpen(err) {
+		t.Fatalf("an unpersisted trip must still block, got %v", err)
+	}
+
+	store.broken = false
+	if err := b.Sync(ctx); err != nil {
+		t.Fatalf("Sync must persist the pending trip: %v", err)
+	}
+	restarted, _ := newTestBreaker(CircuitConfig{}, cm)
+	if err := restarted.Acquire(ctx, nil); !IsCircuitOpen(err) {
+		t.Fatalf("the trip must survive a restart once persisted, got %v", err)
 	}
 }
