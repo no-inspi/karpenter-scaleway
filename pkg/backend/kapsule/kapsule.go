@@ -36,18 +36,14 @@ const (
 	backendName = "kapsule"
 
 	createTimeout = 4 * time.Minute
-
-	// failedPoolDeleteTimeout bounds how long Create keeps retrying the
-	// deletion of a pool whose node never became Ready. Scaleway rejects
-	// DeletePool with a transient_state error while the pool is still
-	// "scaling" — exactly the state a creation_error pool is in.
-	failedPoolDeleteTimeout       = 2 * time.Minute
-	failedPoolDeleteRetryInterval = 10 * time.Second
 )
 
 // Options bundles dependencies for New.
 type Options struct {
-	Kapsule    scaleway.KapsuleAPI
+	Kapsule scaleway.KapsuleAPI
+	// Servers terminates Instances directly when deleting their pool is not
+	// enough. Nil makes every such termination fail loudly.
+	Servers    scaleway.ServerAPI
 	KubeClient client.Client
 	Pricing    *pricing.Provider
 	Quota      QuotaConfig
@@ -61,6 +57,7 @@ type Options struct {
 // managed-Kubernetes node pools.
 type Kapsule struct {
 	kapsule    scaleway.KapsuleAPI
+	servers    scaleway.ServerAPI
 	kubeClient client.Client
 	pricing    *pricing.Provider
 	quota      QuotaConfig
@@ -68,11 +65,7 @@ type Kapsule struct {
 	log        logr.Logger
 
 	unavailable *unavailableOfferings
-
-	// failedPoolDeleteTimeout / failedPoolDeleteRetryInterval are fields so
-	// tests can shrink them.
-	failedPoolDeleteTimeout       time.Duration
-	failedPoolDeleteRetryInterval time.Duration
+	reaper      *reaper
 }
 
 // New validates Options and returns a ready-to-use Kapsule backend. A zero
@@ -102,8 +95,13 @@ func New(opts Options) (*Kapsule, error) {
 	if breaker == nil {
 		breaker = NewBreaker(CircuitConfig{}, nil, opts.Log)
 	}
-	return &Kapsule{
+	servers := opts.Servers
+	if servers == nil {
+		servers = noServerAPI{}
+	}
+	k := &Kapsule{
 		kapsule:    opts.Kapsule,
+		servers:    servers,
 		kubeClient: opts.KubeClient,
 		pricing:    opts.Pricing,
 		quota:      q,
@@ -111,10 +109,9 @@ func New(opts Options) (*Kapsule, error) {
 		log:        opts.Log,
 
 		unavailable: newUnavailableOfferings(),
-
-		failedPoolDeleteTimeout:       failedPoolDeleteTimeout,
-		failedPoolDeleteRetryInterval: failedPoolDeleteRetryInterval,
-	}, nil
+	}
+	k.reaper = newReaper(k)
+	return k, nil
 }
 
 // Name returns the backend identifier.
@@ -359,8 +356,20 @@ func (k *Kapsule) createInZone(ctx context.Context, nc *karpv1.NodeClaim, zone s
 		if !capacityError {
 			k.breaker.RecordFailure(ctx, TripCreateFailed, fmt.Sprintf("NodeClaim %s, pool %s (%s in %s) did not become usable", nc.Name, pool.ID, instanceType, zone))
 		}
-		k.deleteFailedPool(nc.Name, pool.ID)
+		// Never DeletePool inline: the pool may still be provisioning, and
+		// deleting it now can leave a billed Instance behind. The reaper
+		// waits for a stable state and runs on a detached context, so
+		// Create returns right away even when ctx is already cancelled.
+		k.reaper.cleanupPool(pool.ID, nc.Name, "create_failed")
 	}()
+
+	// A name conflict can hand back the pool of an earlier failed attempt
+	// for this NodeClaim that is being deleted (possibly stuck there). It
+	// will never become a node: fail now instead of waiting on it. The
+	// deferred cleanup still makes sure its Instance does not survive.
+	if pool.Status == k8s.PoolStatusDeleting {
+		return nil, fmt.Errorf("existing pool %s for NodeClaim %s is being deleted, refusing to adopt it", pool.ID, nc.Name)
+	}
 
 	// CreatePool is idempotent: on a name conflict it returns the pool an
 	// earlier Create (e.g. a previous leader) made for this NodeClaim, whose
@@ -424,39 +433,6 @@ func (k *Kapsule) createInZone(ctx context.Context, nc *karpv1.NodeClaim, zone s
 		"node", out.Status.NodeName,
 	)
 	return out, nil
-}
-
-// deleteFailedPool removes a pool whose node never became Ready. Retryable
-// failures (pool still "scaling", 429, 5xx — see scaleway.IsRetryable) are
-// retried until failedPoolDeleteTimeout; every failure is logged so a leaked
-// pool is visible. It runs on a fresh context: the caller's ctx may already
-// be cancelled (that is often why the wait failed).
-func (k *Kapsule) deleteFailedPool(ncName, poolID string) {
-	ctx, cancel := context.WithTimeout(context.Background(), k.failedPoolDeleteTimeout)
-	defer cancel()
-	for attempt := 1; ; attempt++ {
-		err := k.kapsule.DeletePool(ctx, poolID)
-		if err == nil {
-			if attempt > 1 {
-				k.log.Info("deleted failed kapsule pool", "nodeclaim", ncName, "pool", poolID, "attempts", attempt)
-			}
-			return
-		}
-		if !scaleway.IsRetryable(err) {
-			k.log.Error(err, "failed to delete failed kapsule pool, giving up (pool may be leaked)",
-				"nodeclaim", ncName, "pool", poolID, "attempts", attempt)
-			return
-		}
-		k.log.Info("delete of failed kapsule pool rejected, retrying",
-			"nodeclaim", ncName, "pool", poolID, "attempt", attempt, "err", err.Error())
-		select {
-		case <-ctx.Done():
-			k.log.Error(err, "timed out deleting failed kapsule pool (pool may be leaked)",
-				"nodeclaim", ncName, "pool", poolID, "attempts", attempt, "timeout", k.failedPoolDeleteTimeout)
-			return
-		case <-time.After(k.failedPoolDeleteRetryInterval):
-		}
-	}
 }
 
 // Delete removes the Kapsule pool backing the NodeClaim, which also

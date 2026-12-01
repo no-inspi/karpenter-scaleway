@@ -272,6 +272,22 @@ func (c *KapsuleClient) DeletePool(ctx context.Context, poolID string) error {
 	return fmt.Errorf("delete pool %s: %w", poolID, err)
 }
 
+// ErrPoolNotFound is returned (wrapped) by GetPool when the pool no longer
+// exists.
+var ErrPoolNotFound = errors.New("kapsule pool not found")
+
+// GetPool returns the pool, or an error wrapping ErrPoolNotFound.
+func (c *KapsuleClient) GetPool(ctx context.Context, poolID string) (*KapsulePool, error) {
+	p, err := c.api.GetPool(&k8s.GetPoolRequest{Region: c.region, PoolID: poolID}, scw.WithContext(ctx))
+	if err != nil {
+		if isNotFound(err) {
+			return nil, fmt.Errorf("pool %s: %w", poolID, ErrPoolNotFound)
+		}
+		return nil, fmt.Errorf("get pool %s: %w", poolID, err)
+	}
+	return toKapsulePool(p), nil
+}
+
 // ListPools returns all karpenter-managed Kapsule pools in the cluster.
 func (c *KapsuleClient) ListPools(ctx context.Context) ([]*KapsulePool, error) {
 	resp, err := c.api.ListPools(&k8s.ListPoolsRequest{

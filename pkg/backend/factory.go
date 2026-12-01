@@ -21,6 +21,9 @@ type SharedOptions struct {
 	Instance scaleway.InstanceAPI
 	// Kapsule is the Scaleway K8s pool API client. Required for Kapsule.
 	Kapsule scaleway.KapsuleAPI
+	// Servers terminates the Instance behind a Kapsule node when deleting
+	// its pool is not enough. Required for Kapsule.
+	Servers scaleway.ServerAPI
 	// K8s is the generic K8s API client. Required for Kosmos healthchecks
 	// (Kapsule uses its own KapsuleAPI.GetCluster).
 	K8s scaleway.K8sAPI
@@ -46,6 +49,7 @@ func New(kind Kind, opts SharedOptions) (Backend, error) {
 	case KindKapsule:
 		return kapsule.New(kapsule.Options{
 			Kapsule:    opts.Kapsule,
+			Servers:    opts.Servers,
 			KubeClient: opts.KubeClient,
 			Pricing:    opts.Pricing,
 			Quota:      kapsule.LoadQuotaConfig(opts.Log),

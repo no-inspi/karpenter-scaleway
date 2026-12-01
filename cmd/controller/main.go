@@ -176,6 +176,7 @@ func buildBackend(kind backend.Kind, cfg config, scwClient *scw.Client, k8sAPI s
 		kapsuleClient := scaleway.NewKapsuleClient(scwClient, cfg.region, cfg.clusterID)
 		return backend.New(kind, backend.SharedOptions{
 			Kapsule:    kapsuleClient,
+			Servers:    scaleway.NewServerClient(scwClient, cfg.region),
 			KubeClient: kc,
 			APIReader:  apiReader,
 			ClusterID:  cfg.clusterID,
