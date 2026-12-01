@@ -19,6 +19,7 @@ resource "scaleway_iam_policy" "controller" {
     permission_set_names = [
       "KubernetesFullAccess",
       "InstancesFullAccess",
+      "BlockStorageFullAccess",
       "IPAMFullAccess",
       "VPCFullAccess",
     ]

@@ -28,11 +28,30 @@ type InstanceAPI interface {
 type KapsuleAPI interface {
 	CreatePool(ctx context.Context, params CreatePoolParams) (*KapsulePool, error)
 	DeletePool(ctx context.Context, poolID string) error
+	// GetPool returns an error wrapping ErrPoolNotFound once the pool is gone.
+	GetPool(ctx context.Context, poolID string) (*KapsulePool, error)
 	WaitForNodeReady(ctx context.Context, poolID string, timeout time.Duration) (*KapsuleNode, error)
 	ListPools(ctx context.Context) ([]*KapsulePool, error)
 	ListNodesForPool(ctx context.Context, poolID string) ([]*KapsuleNode, error)
 	CountPools(ctx context.Context) (total, karpenterManaged int, err error)
 	GetCluster(ctx context.Context) (*Cluster, error)
+}
+
+// ServerAPI is the surface the Kapsule backend uses to terminate the
+// Instance behind a node directly, when deleting its pool is not enough
+// (pool stuck in "deleting" while the Instance keeps running and billing).
+type ServerAPI interface {
+	// GetServer returns an error wrapping ErrServerNotFound once the
+	// Instance is gone.
+	GetServer(ctx context.Context, zone scw.Zone, id string) (*Server, error)
+	// ListServers returns the Instances carrying all of tags in the
+	// region's zones (Kapsule tags node Instances kapsule=<cluster>,
+	// pool=<pool>).
+	ListServers(ctx context.Context, tags ...string) ([]*Server, error)
+	// TerminateServer deletes the Instance with its root volume and
+	// flexible IPs; attached data volumes (PersistentVolumes) are detached
+	// first and never deleted. Idempotent: nil when the Instance is gone.
+	TerminateServer(ctx context.Context, zone scw.Zone, id string) error
 }
 
 // K8sAPI is the surface boot-time auto-detection consumes — currently a

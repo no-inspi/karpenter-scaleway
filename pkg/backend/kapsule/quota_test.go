@@ -68,6 +68,8 @@ func newKapsuleWithQuota(t *testing.T, api *fakeKapsule, quota QuotaConfig, objs
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	fastCleanup(bk)
+	t.Cleanup(bk.reaper.wait)
 	return bk
 }
 

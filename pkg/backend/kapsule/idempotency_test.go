@@ -226,6 +226,7 @@ func TestCreate_ExistingPoolWithNonCandidateTypeIsDeleted(t *testing.T) {
 	if _, err := bk.Create(context.Background(), nc); err == nil {
 		t.Fatal("Create: want error for an existing pool whose type is not a candidate")
 	}
+	bk.reaper.wait()
 	if len(api.deletePoolCalls) != 1 || api.deletePoolCalls[0] != "pool-existing" {
 		t.Fatalf("DeletePool calls = %v, want [pool-existing]", api.deletePoolCalls)
 	}
@@ -239,6 +240,7 @@ func TestCreate_ExistingPoolWithNonCandidateZoneIsDeleted(t *testing.T) {
 	if _, err := bk.Create(context.Background(), nc); err == nil {
 		t.Fatal("Create: want error for an existing pool whose zone is not a candidate")
 	}
+	bk.reaper.wait()
 	if len(api.deletePoolCalls) != 1 || api.deletePoolCalls[0] != "pool-existing" {
 		t.Fatalf("DeletePool calls = %v, want [pool-existing]", api.deletePoolCalls)
 	}

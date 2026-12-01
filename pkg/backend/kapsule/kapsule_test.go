@@ -3,6 +3,8 @@ package kapsule
 import (
 	"context"
 	"errors"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -12,6 +14,8 @@ import (
 	"github.com/no-inspi/karpenter-scaleway/pkg/scaleway"
 
 	"github.com/go-logr/logr"
+	k8s "github.com/scaleway/scaleway-sdk-go/api/k8s/v1"
+	"github.com/scaleway/scaleway-sdk-go/scw"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -23,7 +27,14 @@ import (
 	karpcp "sigs.k8s.io/karpenter/pkg/cloudprovider"
 )
 
+// fakeKapsule is a thread-safe KapsuleAPI fake (the reaper calls it from
+// background goroutines). Pools returned by CreatePool are tracked so
+// GetPool / DeletePool behave like a tiny Scaleway: a created pool is
+// "ready" unless createPoolFn says otherwise, and a successful DeletePool
+// removes it unless it is listed in stuckDeleting.
 type fakeKapsule struct {
+	mu sync.Mutex
+
 	listResp        []*scaleway.KapsulePool
 	listErr         error
 	listNodes       map[string][]*scaleway.KapsuleNode
@@ -39,6 +50,19 @@ type fakeKapsule struct {
 	createPoolCalls int
 	waitForNodeFn   func(ctx context.Context, poolID string, timeout time.Duration) (*scaleway.KapsuleNode, error)
 
+	// pools is the fake's view of the live pools (seeded by CreatePool).
+	pools map[string]*scaleway.KapsulePool
+	// getPoolFn overrides GetPool entirely when set.
+	getPoolFn    func(poolID string) (*scaleway.KapsulePool, error)
+	getPoolCalls int
+	// stuckDeleting pools go to "deleting" on DeletePool and never leave.
+	stuckDeleting map[string]bool
+	// deleted pools are gone for GetPool, even if still in listResp.
+	deleted map[string]bool
+	// onPoolDeleted is called after a pool is really deleted (e.g. to kill
+	// its fake Instance, as Scaleway does).
+	onPoolDeleted func(id string)
+
 	countTotal  int
 	countKarp   int
 	countErr    error
@@ -49,20 +73,101 @@ type fakeKapsule struct {
 }
 
 func (f *fakeKapsule) CreatePool(ctx context.Context, params scaleway.CreatePoolParams) (*scaleway.KapsulePool, error) {
+	f.mu.Lock()
 	f.createPoolCalls++
-	if f.createPoolFn != nil {
-		return f.createPoolFn(ctx, params)
+	fn := f.createPoolFn
+	f.mu.Unlock()
+	if fn == nil {
+		return nil, errors.New("CreatePool not used in these tests")
 	}
-	return nil, errors.New("CreatePool not used in these tests")
+	p, err := fn(ctx, params)
+	if err == nil && p != nil {
+		f.mu.Lock()
+		if f.pools == nil {
+			f.pools = map[string]*scaleway.KapsulePool{}
+		}
+		if _, seen := f.pools[p.ID]; !seen {
+			cp := *p
+			if cp.Status == "" {
+				cp.Status = k8s.PoolStatusReady
+			}
+			f.pools[p.ID] = &cp
+		}
+		f.mu.Unlock()
+	}
+	return p, err
 }
 func (f *fakeKapsule) DeletePool(_ context.Context, id string) error {
+	f.mu.Lock()
+	hook := f.onPoolDeleted
+	reallyDeleted := false
+	defer func() {
+		f.mu.Unlock()
+		if reallyDeleted && hook != nil {
+			hook(id)
+		}
+	}()
 	f.deletePoolCalls = append(f.deletePoolCalls, id)
+	err := f.deletePoolErr
 	if len(f.deletePoolErrs) > 0 {
-		err := f.deletePoolErrs[0]
+		err = f.deletePoolErrs[0]
 		f.deletePoolErrs = f.deletePoolErrs[1:]
-		return err
 	}
-	return f.deletePoolErr
+	if err == nil {
+		if f.stuckDeleting[id] {
+			if p, ok := f.pools[id]; ok && p.Status != k8s.PoolStatusDeleting {
+				p.Status = k8s.PoolStatusDeleting
+				p.UpdatedAt = time.Now()
+			}
+		} else {
+			delete(f.pools, id)
+			if f.deleted == nil {
+				f.deleted = map[string]bool{}
+			}
+			reallyDeleted = !f.deleted[id]
+			f.deleted[id] = true
+		}
+	}
+	return err
+}
+func (f *fakeKapsule) GetPool(_ context.Context, id string) (*scaleway.KapsulePool, error) {
+	f.mu.Lock()
+	f.getPoolCalls++
+	fn := f.getPoolFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(id)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.deleted[id] {
+		return nil, fmt.Errorf("pool %s: %w", id, scaleway.ErrPoolNotFound)
+	}
+	if p, ok := f.pools[id]; ok {
+		cp := *p
+		return &cp, nil
+	}
+	for _, p := range f.listResp {
+		if p.ID == id {
+			cp := *p
+			return &cp, nil
+		}
+	}
+	return nil, fmt.Errorf("pool %s: %w", id, scaleway.ErrPoolNotFound)
+}
+func (f *fakeKapsule) setPool(p *scaleway.KapsulePool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.pools == nil {
+		f.pools = map[string]*scaleway.KapsulePool{}
+	}
+	cp := *p
+	f.pools[p.ID] = &cp
+}
+func (f *fakeKapsule) deleteCalls() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.deletePoolCalls...)
 }
 func (f *fakeKapsule) WaitForNodeReady(ctx context.Context, poolID string, timeout time.Duration) (*scaleway.KapsuleNode, error) {
 	if f.waitForNodeFn != nil {
@@ -71,12 +176,26 @@ func (f *fakeKapsule) WaitForNodeReady(ctx context.Context, poolID string, timeo
 	return nil, errors.New("WaitForNodeReady not used")
 }
 func (f *fakeKapsule) ListPools(_ context.Context) ([]*scaleway.KapsulePool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	return f.listResp, f.listErr
 }
 func (f *fakeKapsule) ListNodesForPool(_ context.Context, poolID string) ([]*scaleway.KapsuleNode, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	return f.listNodes[poolID], nil
 }
+func (f *fakeKapsule) setNodes(poolID string, nodes ...*scaleway.KapsuleNode) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.listNodes == nil {
+		f.listNodes = map[string][]*scaleway.KapsuleNode{}
+	}
+	f.listNodes[poolID] = nodes
+}
 func (f *fakeKapsule) CountPools(_ context.Context) (int, int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.countCalls++
 	if f.countErr != nil {
 		return 0, 0, f.countErr
@@ -88,6 +207,131 @@ func (f *fakeKapsule) CountPools(_ context.Context) (int, int, error) {
 }
 func (f *fakeKapsule) GetCluster(_ context.Context) (*scaleway.Cluster, error) {
 	return f.clusterResp, f.clusterErr
+}
+
+// fakeServers is a thread-safe ServerAPI fake. Servers present in alive are
+// running; TerminateServer removes them (unless terminateErr is set).
+type fakeServers struct {
+	mu             sync.Mutex
+	alive          map[string]bool
+	tags           map[string][]string
+	created        map[string]time.Time
+	listErr        error
+	terminateCalls []string
+	terminateErr   error
+	// terminateErrs is consumed one entry per TerminateServer on a live
+	// server, then falls back to terminateErr.
+	terminateErrs []error
+	getErr        error
+}
+
+func newFakeServers(ids ...string) *fakeServers {
+	f := &fakeServers{alive: map[string]bool{}}
+	for _, id := range ids {
+		f.alive[id] = true
+	}
+	return f
+}
+
+func (f *fakeServers) GetServer(_ context.Context, zone scw.Zone, id string) (*scaleway.Server, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.getErr != nil {
+		return nil, f.getErr
+	}
+	if !f.alive[id] {
+		return nil, fmt.Errorf("server %s: %w", id, scaleway.ErrServerNotFound)
+	}
+	return &scaleway.Server{ID: id, Zone: zone, State: "running"}, nil
+}
+
+// addTagged registers a running server with Kapsule-like tags.
+func (f *fakeServers) addTagged(id string, created time.Time, tags ...string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.tags == nil {
+		f.tags = map[string][]string{}
+		f.created = map[string]time.Time{}
+	}
+	f.alive[id] = true
+	f.tags[id] = tags
+	f.created[id] = created
+}
+
+func (f *fakeServers) ListServers(_ context.Context, tags ...string) ([]*scaleway.Server, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	var out []*scaleway.Server
+	for id, alive := range f.alive {
+		if !alive {
+			continue
+		}
+		have := map[string]bool{}
+		for _, t := range f.tags[id] {
+			have[t] = true
+		}
+		match := true
+		for _, t := range tags {
+			if !have[t] {
+				match = false
+			}
+		}
+		if match {
+			out = append(out, &scaleway.Server{ID: id, Zone: "fr-par-1", State: "running", Tags: f.tags[id], CreatedAt: f.created[id]})
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeServers) TerminateServer(_ context.Context, zone scw.Zone, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.alive[id] {
+		return nil // already gone: nothing to terminate (real client only finishes leftovers)
+	}
+	f.terminateCalls = append(f.terminateCalls, string(zone)+"/"+id)
+	if len(f.terminateErrs) > 0 {
+		err := f.terminateErrs[0]
+		f.terminateErrs = f.terminateErrs[1:]
+		if err != nil {
+			return err
+		}
+	} else if f.terminateErr != nil {
+		return f.terminateErr
+	}
+	delete(f.alive, id)
+	return nil
+}
+
+func (f *fakeServers) kill(id string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.alive, id)
+}
+
+func (f *fakeServers) calls() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.terminateCalls...)
+}
+
+func (f *fakeServers) isAlive(id string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.alive[id]
+}
+
+// fastCleanup shrinks the reaper timings for tests.
+func fastCleanup(bk *Kapsule) {
+	bk.reaper.cfg = cleanupConfig{
+		pollInterval:   time.Millisecond,
+		stableTimeout:  50 * time.Millisecond,
+		deletingGrace:  20 * time.Millisecond,
+		cleanupTimeout: 2 * time.Second,
+	}
 }
 
 func newScheme(t *testing.T) *runtime.Scheme {
@@ -116,6 +360,8 @@ func newKapsule(t *testing.T, api scaleway.KapsuleAPI, kc client.Client) *Kapsul
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	fastCleanup(bk)
+	t.Cleanup(bk.reaper.wait)
 	return bk
 }
 
