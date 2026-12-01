@@ -156,7 +156,9 @@ pools as soon as one of these happens:
   `ready` longer than `unhealthyAfter` (`upgrading` pools, and `deleting`
   pools whose Instances are already gone, do not count);
 - more than `maxPoolCreations` pools are created within `window`;
-- a launched NodeClaim is deleted without ever registering.
+- a launched NodeClaim is deleted without ever registering, once it is
+  old enough for Karpenter's 15 min registration timeout (deleting a
+  booting NodeClaim on purpose does not count).
 
 While it is open, Create is refused before any Scaleway call and pods stay
 Pending. The state lives in the `<release>-create-circuit` ConfigMap

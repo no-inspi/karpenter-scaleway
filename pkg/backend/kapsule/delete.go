@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/no-inspi/karpenter-scaleway/pkg/scaleway"
 
@@ -157,9 +158,23 @@ func (k *Kapsule) recordUnregisteredDeletion(ctx context.Context, nc *karpv1.Nod
 			return
 		}
 	}
+	// A NodeClaim deleted before Karpenter's registration timeout was
+	// deleted on purpose (kubectl delete, NodePool or NodeClass removed),
+	// not because its node failed to join: that is not a provisioning
+	// failure.
+	if age := time.Since(nc.CreationTimestamp.Time); !nc.CreationTimestamp.IsZero() && age < notRegisteredMinAge {
+		k.log.Info("unregistered NodeClaim deleted before the registration timeout, not counted as a failure",
+			"nodeclaim", nc.Name, "age", age.Round(time.Second))
+		return
+	}
 	k.breaker.RecordFailure(ctx, TripNotRegistered, fmt.Sprintf("NodeClaim %s (providerID %s) deleted without ever registering",
 		nc.Name, nc.Status.ProviderID))
 }
+
+// notRegisteredMinAge is the NodeClaim age from which an unregistered
+// deletion is attributed to Karpenter's registration timeout (15 min,
+// lifecycle/liveness.go), with a minute of margin.
+const notRegisteredMinAge = 14 * time.Minute
 
 func deletionKey(nc *karpv1.NodeClaim) string { return string(nc.UID) + "/" + nc.Name }
 
