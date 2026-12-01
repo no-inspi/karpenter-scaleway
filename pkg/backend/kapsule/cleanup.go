@@ -157,8 +157,7 @@ func (r *reaper) runPoolCleanup(ctx context.Context, poolID, ncName, reason stri
 			// The pool is gone; make sure no Instance survived it. Retry
 			// until they are all gone: nobody else will (Karpenter never
 			// calls Delete for a NodeClaim that failed to launch).
-			r.discoverByTag(ctx, log, poolID, inst)
-			if r.terminateAll(ctx, poolID, reason, inst) {
+			if r.discoverByTag(ctx, log, poolID, inst) && r.terminateAll(ctx, poolID, reason, inst) {
 				log.Info("kapsule pool cleaned up", "elapsed", time.Since(start).Round(time.Second))
 				cleanupOutcomes.WithLabelValues("pool_deleted").Inc()
 				return
@@ -179,7 +178,9 @@ func (r *reaper) runPoolCleanup(ctx context.Context, poolID, ncName, reason stri
 				if pool.Since(time.Now()) < r.cfg.deletingGrace {
 					break
 				}
-				r.discoverByTag(ctx, log, poolID, inst)
+				if !r.discoverByTag(ctx, log, poolID, inst) {
+					break // Instance API unreadable: do not conclude "no instance"
+				}
 				if inst.empty() {
 					log.Error(errors.New("pool stuck in deleting"), "kapsule pool stuck in deleting and no instance found for it; left to the garbage collector",
 						"deletingFor", pool.Since(time.Now()).Round(time.Second))
@@ -200,7 +201,9 @@ func (r *reaper) runPoolCleanup(ctx context.Context, poolID, ncName, reason stri
 				// incident, so only do it once its Instance is known and
 				// terminated. With no Instance at all nothing is billed:
 				// keep waiting (the breaker counts the pool as unhealthy).
-				r.discoverByTag(ctx, log, poolID, inst)
+				if !r.discoverByTag(ctx, log, poolID, inst) {
+					break
+				}
 				if inst.empty() {
 					log.Info("kapsule pool still transient and no instance found yet, not deleting it",
 						"status", pool.Status, "nodes", nodeStatuses(nodes))
@@ -268,16 +271,18 @@ func (p *poolInstances) allTerminated() bool {
 
 // discoverByTag finds the pool's Instances through the Instance API (Kapsule
 // tags them pool=<id>), for when the node does not expose a providerID yet
-// or the pool is gone.
-func (r *reaper) discoverByTag(ctx context.Context, log logr.Logger, poolID string, inst *poolInstances) {
+// or the pool is gone. It reports false when the listing failed: callers
+// must then not conclude that the pool has no Instance.
+func (r *reaper) discoverByTag(ctx context.Context, log logr.Logger, poolID string, inst *poolInstances) bool {
 	srvs, err := r.k.servers.ListServers(ctx, scaleway.KapsulePoolTagPrefix+poolID)
 	if err != nil {
 		log.Info("listing instances by pool tag failed, retrying", "err", err.Error())
-		return
+		return false
 	}
 	for _, s := range srvs {
 		inst.add(s.ProviderID())
 	}
+	return true
 }
 
 // terminateAll terminates every Instance not yet confirmed gone and reports
