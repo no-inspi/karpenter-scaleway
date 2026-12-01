@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"sync"
 	"time"
 
 	v1alpha1 "github.com/no-inspi/karpenter-scaleway/api/v1alpha1"
@@ -97,6 +98,11 @@ type Kapsule struct {
 
 	unavailable *unavailableOfferings
 	reaper      *reaper
+
+	// recorded holds the NodeClaims whose unregistered deletion was already
+	// reported to the breaker.
+	recordedMu sync.Mutex
+	recorded   map[string]struct{}
 }
 
 // New validates Options and returns a ready-to-use Kapsule backend. A zero
@@ -142,6 +148,7 @@ func New(opts Options) (*Kapsule, error) {
 		log:           opts.Log,
 
 		unavailable: newUnavailableOfferings(),
+		recorded:    map[string]struct{}{},
 	}
 	k.reaper = newReaper(k)
 	return k, nil
@@ -484,48 +491,6 @@ func (k *Kapsule) createInZone(ctx context.Context, nc *karpv1.NodeClaim, zone s
 		"node", out.Status.NodeName,
 	)
 	return out, nil
-}
-
-// Delete removes the Kapsule pool backing the NodeClaim, which also
-// terminates the underlying instance. Per the Karpenter contract Delete
-// returns NodeClaimNotFoundError once the pool is confirmed gone.
-func (k *Kapsule) Delete(ctx context.Context, nc *karpv1.NodeClaim) error {
-	k.recordUnregisteredDeletion(ctx, nc)
-	poolID := nc.Annotations[PoolIDAnnotationKey]
-	if poolID == "" {
-		// Fallback: scan pools for the nodeclaim=<name> tag.
-		pools, err := k.kapsule.ListPools(ctx)
-		if err != nil {
-			return fmt.Errorf("list kapsule pools: %w", err)
-		}
-		for _, p := range pools {
-			if p.NodeClaim == nc.Name {
-				poolID = p.ID
-				break
-			}
-		}
-	}
-	if poolID == "" {
-		k.log.Info("delete: no pool found", "nodeclaim", nc.Name)
-		return karpcp.NewNodeClaimNotFoundError(fmt.Errorf("no pool for NodeClaim %s", nc.Name))
-	}
-	k.log.Info("delete: removing pool", "nodeclaim", nc.Name, "pool", poolID)
-	if err := k.kapsule.DeletePool(ctx, poolID); err != nil {
-		return fmt.Errorf("kapsule delete pool %s: %w", poolID, err)
-	}
-	k.log.Info("delete: pool removed", "nodeclaim", nc.Name, "pool", poolID)
-	return karpcp.NewNodeClaimNotFoundError(fmt.Errorf("pool %s deleted", poolID))
-}
-
-// recordUnregisteredDeletion trips the breaker when a NodeClaim that was
-// launched (it has a ProviderID, so an instance was billed) is deleted
-// without ever registering: in practice Karpenter's registration timeout,
-// i.e. a node that booted but never joined the cluster.
-func (k *Kapsule) recordUnregisteredDeletion(ctx context.Context, nc *karpv1.NodeClaim) {
-	if nc.Status.ProviderID == "" || nc.StatusConditions().Get(karpv1.ConditionTypeRegistered).IsTrue() {
-		return
-	}
-	k.breaker.RecordFailure(ctx, TripNotRegistered, fmt.Sprintf("NodeClaim %s (providerID %s) deleted without ever registering", nc.Name, nc.Status.ProviderID))
 }
 
 // Get finds the NodeClaim for a given providerID by scanning karpenter-managed

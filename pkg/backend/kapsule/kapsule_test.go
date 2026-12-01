@@ -24,7 +24,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	karpapi "sigs.k8s.io/karpenter/pkg/apis"
 	karpv1 "sigs.k8s.io/karpenter/pkg/apis/v1"
-	karpcp "sigs.k8s.io/karpenter/pkg/cloudprovider"
 )
 
 // fakeKapsule is a thread-safe KapsuleAPI fake (the reaper calls it from
@@ -366,49 +365,6 @@ func newKapsule(t *testing.T, api scaleway.KapsuleAPI, kc client.Client) *Kapsul
 	fastCleanup(bk)
 	t.Cleanup(bk.reaper.wait)
 	return bk
-}
-
-// Per Karpenter contract Delete must return NodeClaimNotFoundError after
-// the pool is confirmed gone.
-func TestDelete_ReturnsNodeClaimNotFoundOnSuccess(t *testing.T) {
-	api := &fakeKapsule{}
-	kc := fake.NewClientBuilder().WithScheme(newScheme(t)).Build()
-	bk := newKapsule(t, api, kc)
-
-	nc := &karpv1.NodeClaim{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:        "nc-1",
-			Annotations: map[string]string{PoolIDAnnotationKey: "pool-uuid"},
-		},
-	}
-	err := bk.Delete(context.Background(), nc)
-	if !karpcp.IsNodeClaimNotFoundError(err) {
-		t.Fatalf("expected NodeClaimNotFoundError, got %v", err)
-	}
-	if len(api.deletePoolCalls) != 1 || api.deletePoolCalls[0] != "pool-uuid" {
-		t.Fatalf("expected one DeletePool(pool-uuid), got %v", api.deletePoolCalls)
-	}
-}
-
-// Tag-based fallback when the annotation is missing.
-func TestDelete_FallsBackToPoolTagLookup(t *testing.T) {
-	api := &fakeKapsule{
-		listResp: []*scaleway.KapsulePool{
-			{ID: "pool-other", NodeClaim: "other-nc"},
-			{ID: "pool-target", NodeClaim: "nc-2"},
-		},
-	}
-	kc := fake.NewClientBuilder().WithScheme(newScheme(t)).Build()
-	bk := newKapsule(t, api, kc)
-
-	nc := &karpv1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Name: "nc-2"}}
-	err := bk.Delete(context.Background(), nc)
-	if !karpcp.IsNodeClaimNotFoundError(err) {
-		t.Fatalf("expected NodeClaimNotFoundError, got %v", err)
-	}
-	if len(api.deletePoolCalls) != 1 || api.deletePoolCalls[0] != "pool-target" {
-		t.Fatalf("expected DeletePool(pool-target), got %v", api.deletePoolCalls)
-	}
 }
 
 func TestGet_FindsByProviderID(t *testing.T) {
