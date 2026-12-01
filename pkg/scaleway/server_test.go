@@ -50,6 +50,9 @@ type fakeScaleway struct {
 	requests []string
 	// volumeBusy makes the first N volume deletions fail with 412.
 	volumeBusy int
+	// localRoot gives the server an l_ssd root volume and an l_ssd data
+	// volume instead of the sbs ones.
+	localRoot bool
 }
 
 func (f *fakeScaleway) handler(t *testing.T) http.HandlerFunc {
@@ -66,6 +69,12 @@ func (f *fakeScaleway) handler(t *testing.T) http.HandlerFunc {
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/servers/srv-1"):
 			if f.state == "" {
 				notFound()
+				return
+			}
+			if f.localRoot {
+				_, _ = w.Write([]byte(`{"server":{"id":"srv-1","zone":"fr-par-1","state":"` + f.state + `",
+				"volumes":{"0":{"id":"vol-local-root","volume_type":"l_ssd","boot":true},"1":{"id":"vol-local-data","volume_type":"l_ssd","boot":false}},
+				"public_ips":[]}}`))
 				return
 			}
 			_, _ = w.Write([]byte(`{"server":{"id":"srv-1","zone":"fr-par-1","state":"` + f.state + `",
@@ -96,6 +105,8 @@ func (f *fakeScaleway) handler(t *testing.T) http.HandlerFunc {
 				_, _ = w.Write([]byte(`{"type":"precondition_failed","precondition":"resource_still_in_use","message":"volume in use"}`))
 				return
 			}
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/instance/v1/zones/fr-par-1/volumes/vol-local-root"):
 			w.WriteHeader(http.StatusNoContent)
 		case r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/ips/ip-flex"):
 			w.WriteHeader(http.StatusNoContent)
@@ -302,5 +313,22 @@ func TestGetPool_MapsStatusAndDates(t *testing.T) {
 	now := time.Date(2026, 11, 29, 7, 6, 0, 0, time.UTC)
 	if got := p.Since(now); got != 15*time.Minute {
 		t.Fatalf("Since = %s, want 15m (from updated_at)", got)
+	}
+}
+
+// Review finding: a stopped server is deleted with DeleteServer, which keeps
+// its volumes; a local root volume must be deleted through the Instance API.
+// A local data volume cannot be detached and must not block the deletion.
+func TestTerminateServer_StoppedWithLocalRootDeletesIt(t *testing.T) {
+	f := &fakeScaleway{state: "stopped", localRoot: true}
+	c := newServerClientForTest(t, f)
+	if err := c.TerminateServer(context.Background(), "fr-par-1", "srv-1"); err != nil {
+		t.Fatalf("TerminateServer: %v", err)
+	}
+	if !f.saw("DELETE /instance/v1/zones/fr-par-1/volumes/vol-local-root") {
+		t.Fatalf("local root volume must be deleted, got %v", f.requests)
+	}
+	if f.saw("POST /instance/v1/zones/fr-par-1/servers/srv-1/detach-volume") {
+		t.Fatalf("local data volumes cannot be detached, got %v", f.requests)
 	}
 }

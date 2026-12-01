@@ -34,12 +34,16 @@ type Server struct {
 	State     instance.ServerState
 	Tags      []string
 	CreatedAt time.Time
-	// BootVolumeID is the Block Storage (sbs_volume) root volume, deleted
-	// with the server. Empty for a local root volume (deleted by Scaleway).
-	BootVolumeID string
-	// DataVolumeIDs are the other attached volumes (PersistentVolumes from
-	// the CSI driver). They are detached before the server is terminated
-	// and are NEVER deleted.
+	// BootVolumeID / BootVolumeLocal identify the root volume, deleted with
+	// the server: a Block Storage volume (sbs_volume) through the Block API,
+	// a local one (l_ssd) through the Instance API when the server was
+	// deleted while stopped (the terminate action removes it itself).
+	BootVolumeID    string
+	BootVolumeLocal bool
+	// DataVolumeIDs are the other attached block volumes (PersistentVolumes
+	// from the CSI driver). They are detached before the server is
+	// terminated and are NEVER deleted. Local data volumes cannot be
+	// detached and go with the server.
 	DataVolumeIDs []string
 	// FlexibleIPIDs are the non-dynamic public IPs attached to the server.
 	// Dynamic IPs are released with the server.
@@ -85,6 +89,7 @@ func ParseProviderID(providerID string) (scw.Zone, string, error) {
 type pendingCleanup struct {
 	zone         scw.Zone
 	bootVolumeID string
+	bootLocal    bool
 	ipIDs        []string
 }
 
@@ -156,12 +161,14 @@ func toServer(s *instance.Server) *Server {
 			continue
 		}
 		if v.Boot {
-			if v.VolumeType == instance.VolumeServerVolumeTypeSbsVolume {
-				out.BootVolumeID = v.ID
-			}
+			out.BootVolumeID = v.ID
+			out.BootVolumeLocal = v.VolumeType != instance.VolumeServerVolumeTypeSbsVolume &&
+				v.VolumeType != instance.VolumeServerVolumeTypeBSSD
 			continue
 		}
-		out.DataVolumeIDs = append(out.DataVolumeIDs, v.ID)
+		if v.VolumeType == instance.VolumeServerVolumeTypeSbsVolume || v.VolumeType == instance.VolumeServerVolumeTypeBSSD {
+			out.DataVolumeIDs = append(out.DataVolumeIDs, v.ID)
+		}
 	}
 	for _, ip := range s.PublicIPs {
 		if ip != nil && !ip.Dynamic {
@@ -189,7 +196,7 @@ func (c *ServerClient) TerminateServer(ctx context.Context, zone scw.Zone, id st
 		return err
 	}
 	logger := log.FromContext(ctx).WithValues("server", id, "zone", zone)
-	c.remember(id, pendingCleanup{zone: zone, bootVolumeID: srv.BootVolumeID, ipIDs: srv.FlexibleIPIDs})
+	c.remember(id, pendingCleanup{zone: zone, bootVolumeID: srv.BootVolumeID, bootLocal: srv.BootVolumeLocal, ipIDs: srv.FlexibleIPIDs})
 
 	switch srv.State {
 	case instance.ServerStateRunning, instance.ServerStateStopped, instance.ServerStateStoppedInPlace:
@@ -242,7 +249,7 @@ func (c *ServerClient) finishPending(ctx context.Context, id string) error {
 	}
 	var errs []error
 	if p.bootVolumeID != "" {
-		if err := c.deleteVolume(ctx, p.zone, p.bootVolumeID); err != nil {
+		if err := c.deleteVolume(ctx, p.zone, p.bootVolumeID, p.bootLocal); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -277,13 +284,19 @@ func (c *ServerClient) waitGone(ctx context.Context, zone scw.Zone, id string) e
 	}
 }
 
-// deleteVolume deletes a Block Storage volume, waiting for it to be
-// detached (the detach follows the server deletion asynchronously).
-func (c *ServerClient) deleteVolume(ctx context.Context, zone scw.Zone, id string) error {
+// deleteVolume deletes a root volume (Block API, or Instance API for a local
+// one), waiting for it to be detached (the detach follows the server
+// deletion asynchronously).
+func (c *ServerClient) deleteVolume(ctx context.Context, zone scw.Zone, id string, local bool) error {
 	ctx, cancel := context.WithTimeout(ctx, c.goneTimeout)
 	defer cancel()
 	for {
-		err := c.block.DeleteVolume(&block.DeleteVolumeRequest{Zone: zone, VolumeID: id}, scw.WithContext(ctx))
+		var err error
+		if local {
+			err = c.instance.DeleteVolume(&instance.DeleteVolumeRequest{Zone: zone, VolumeID: id}, scw.WithContext(ctx))
+		} else {
+			err = c.block.DeleteVolume(&block.DeleteVolumeRequest{Zone: zone, VolumeID: id}, scw.WithContext(ctx))
+		}
 		if err == nil || isNotFound(err) {
 			return nil
 		}
