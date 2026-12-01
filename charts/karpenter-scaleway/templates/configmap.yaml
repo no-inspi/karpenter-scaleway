@@ -17,6 +17,7 @@ data:
   SCW_DEFAULT_REGION: {{ .Values.scaleway.region | quote }}
   SCW_FORCE_BACKEND: {{ .Values.forceBackend | quote }}
   LOG_LEVEL: {{ .Values.logLevel | quote }}
+  CIRCUIT_CONFIGMAP_NAME: {{ include "karpenter-scaleway.circuitConfigMapName" . | quote }}
   {{- with .Values.scaleway.kosmos.poolID }}
   SCW_KOSMOS_POOL_ID: {{ . | quote }}
   {{- end }}

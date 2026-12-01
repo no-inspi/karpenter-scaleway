@@ -101,6 +101,16 @@ rules:
   - apiGroups: [""]
     resources: ["secrets", "configmaps"]
     verbs: ["get", "list", "watch"]
+  # Create circuit breaker state (see pkg/backend/kapsule/circuit.go). The
+  # controller creates the ConfigMap on first use; create cannot be scoped by
+  # resourceNames, update can.
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: [{{ include "karpenter-scaleway.circuitConfigMapName" . | quote }}]
+    verbs: ["update", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

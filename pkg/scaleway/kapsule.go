@@ -41,6 +41,27 @@ type KapsulePool struct {
 	// RootVolumeSizeGB is the pool's root volume size in GB (10^9 bytes),
 	// 0 when Scaleway did not report one.
 	RootVolumeSizeGB int64
+	// Status is the Scaleway pool status (ready, scaling, deleting, ...).
+	// A pool being created is "scaling": Scaleway has no "creating" status.
+	Status k8s.PoolStatus
+	// CreatedAt / UpdatedAt are zero when Scaleway did not report them.
+	// UpdatedAt changes on every status transition, so for a pool in
+	// "deleting" it approximates when the deletion started.
+	CreatedAt time.Time
+	UpdatedAt time.Time
+}
+
+// Since returns how long the pool has been in its current status, measured
+// from UpdatedAt (falling back to CreatedAt). Zero when neither is known.
+func (p *KapsulePool) Since(now time.Time) time.Duration {
+	ref := p.UpdatedAt
+	if ref.IsZero() {
+		ref = p.CreatedAt
+	}
+	if ref.IsZero() {
+		return 0
+	}
+	return now.Sub(ref)
 }
 
 // KapsuleNode is a thin view of a node inside a KapsulePool.
@@ -328,6 +349,13 @@ func toKapsulePool(p *k8s.Pool) *KapsulePool {
 		NodeType: NormalizeNodeType(p.NodeType),
 		Zone:     p.Zone,
 		Size:     p.Size,
+		Status:   p.Status,
+	}
+	if p.CreatedAt != nil {
+		kp.CreatedAt = *p.CreatedAt
+	}
+	if p.UpdatedAt != nil {
+		kp.UpdatedAt = *p.UpdatedAt
 	}
 	if p.RootVolumeSize != nil {
 		kp.RootVolumeSizeGB = int64(*p.RootVolumeSize / scw.GB)
