@@ -190,7 +190,7 @@ func TestCreate_RejectedAboveLimit(t *testing.T) {
 // Below the threshold, Create proceeds and the gauge tracks the headroom.
 // CreatePool is reached and only fails because the fake doesn't implement
 // it; we assert on createPoolCalls instead of the final NodeClaim to keep
-// the test independent of the WaitForNodeReady scaffolding.
+// the test independent of the WaitForNodeLaunched scaffolding.
 func TestCreate_AllowedBelowThreshold(t *testing.T) {
 	api := &fakeKapsule{
 		countTotal: 100,

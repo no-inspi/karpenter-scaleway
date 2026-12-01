@@ -48,13 +48,14 @@ func New(kind Kind, opts SharedOptions) (Backend, error) {
 	switch kind {
 	case KindKapsule:
 		return kapsule.New(kapsule.Options{
-			Kapsule:    opts.Kapsule,
-			Servers:    opts.Servers,
-			KubeClient: opts.KubeClient,
-			Pricing:    opts.Pricing,
-			Quota:      kapsule.LoadQuotaConfig(opts.Log),
-			Breaker:    newKapsuleBreaker(opts),
-			Log:        opts.Log,
+			Kapsule:       opts.Kapsule,
+			Servers:       opts.Servers,
+			KubeClient:    opts.KubeClient,
+			Pricing:       opts.Pricing,
+			Quota:         kapsule.LoadQuotaConfig(opts.Log),
+			CreateTimeout: kapsule.LoadCreateTimeout(opts.Log),
+			Breaker:       newKapsuleBreaker(opts),
+			Log:           opts.Log,
 		})
 	case KindKosmos:
 		return kosmos.New(kosmos.Options{

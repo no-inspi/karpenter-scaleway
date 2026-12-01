@@ -241,6 +241,10 @@ func nodesServer(t *testing.T, statusFor func(call int32) string) (*httptest.Ser
 			_, _ = w.Write([]byte(`{"message":"injected failure","type":"unknown"}`))
 			return
 		}
+		providerID := "scaleway://instance/fr-par-1/instance-uuid"
+		if st, ok := strings.CutPrefix(status, "noid:"); ok {
+			status, providerID = st, ""
+		}
 		body, _ := json.Marshal(map[string]interface{}{
 			"total_count": 1,
 			"nodes": []map[string]interface{}{{
@@ -248,7 +252,7 @@ func nodesServer(t *testing.T, statusFor func(call int32) string) (*httptest.Ser
 				"pool_id":     "pool-uuid",
 				"cluster_id":  "cluster-uuid",
 				"name":        "scw-karp-node",
-				"provider_id": "scaleway://instance/fr-par-1/instance-uuid",
+				"provider_id": providerID,
 				"status":      status,
 				"region":      "fr-par",
 			}},
@@ -260,14 +264,14 @@ func nodesServer(t *testing.T, statusFor func(call int32) string) (*httptest.Ser
 	return srv, &calls
 }
 
-// TestWaitForNodeReady_CreationErrorFailsFast is the regression test for
+// TestWaitForNodeLaunched_CreationErrorFailsFast is the regression test for
 // this edge case: when Scaleway moves the pool's node to "creation_error"
-// (capacity shortage), WaitForNodeReady must return ErrNodeCreationError
+// (capacity shortage), WaitForNodeLaunched must return ErrNodeCreationError
 // right away instead of waiting for the full timeout.
-func TestWaitForNodeReady_CreationErrorFailsFast(t *testing.T) {
+func TestWaitForNodeLaunched_CreationErrorFailsFast(t *testing.T) {
 	srv, calls := nodesServer(t, func(call int32) string {
 		if call < 3 {
-			return "creating"
+			return "noid:creating"
 		}
 		return "creation_error"
 	})
@@ -275,43 +279,58 @@ func TestWaitForNodeReady_CreationErrorFailsFast(t *testing.T) {
 	client.nodePollInterval = time.Millisecond
 
 	start := time.Now()
-	node, err := client.WaitForNodeReady(context.Background(), "pool-uuid", time.Minute)
+	node, err := client.WaitForNodeLaunched(context.Background(), "pool-uuid", time.Minute)
 	if !errors.Is(err, ErrNodeCreationError) {
 		t.Fatalf("want ErrNodeCreationError, got node=%v err=%v", node, err)
 	}
 	if elapsed := time.Since(start); elapsed > 10*time.Second {
-		t.Fatalf("WaitForNodeReady took %s, want fail-fast", elapsed)
+		t.Fatalf("WaitForNodeLaunched took %s, want fail-fast", elapsed)
 	}
 	if got := calls.Load(); got != 3 {
 		t.Fatalf("ListNodes calls = %d, want 3", got)
 	}
 }
 
-func TestWaitForNodeReady_ReturnsReadyNode(t *testing.T) {
-	srv, _ := nodesServer(t, func(call int32) string {
-		if call < 2 {
-			return "creating"
+// The node is returned as soon as it has a providerID, long before Ready.
+func TestWaitForNodeLaunched_ReturnsNodeOnceProviderIDKnown(t *testing.T) {
+	srv, calls := nodesServer(t, func(call int32) string {
+		if call < 3 {
+			return "noid:creating"
 		}
-		return "ready"
+		return "starting"
 	})
 	client := newKapsuleClientForTest(t, srv)
 	client.nodePollInterval = time.Millisecond
 
-	node, err := client.WaitForNodeReady(context.Background(), "pool-uuid", time.Minute)
+	node, err := client.WaitForNodeLaunched(context.Background(), "pool-uuid", time.Minute)
 	if err != nil {
-		t.Fatalf("WaitForNodeReady: %v", err)
+		t.Fatalf("WaitForNodeLaunched: %v", err)
 	}
 	if node.ProviderID != "scaleway://instance/fr-par-1/instance-uuid" || node.Name != "scw-karp-node" {
 		t.Fatalf("unexpected node %+v", node)
 	}
+	if got := calls.Load(); got != 3 {
+		t.Fatalf("ListNodes calls = %d, want 3 (return at the first providerID)", got)
+	}
 }
 
-func TestWaitForNodeReady_TimesOut(t *testing.T) {
-	srv, _ := nodesServer(t, func(int32) string { return "creating" })
+// A Ready node is returned even if Scaleway left its providerID empty.
+func TestWaitForNodeLaunched_ReturnsReadyNodeWithoutProviderID(t *testing.T) {
+	srv, _ := nodesServer(t, func(int32) string { return "noid:ready" })
+	client := newKapsuleClientForTest(t, srv)
+	client.nodePollInterval = time.Millisecond
+	node, err := client.WaitForNodeLaunched(context.Background(), "pool-uuid", time.Minute)
+	if err != nil || node == nil {
+		t.Fatalf("want the ready node, got %v %v", node, err)
+	}
+}
+
+func TestWaitForNodeLaunched_TimesOut(t *testing.T) {
+	srv, _ := nodesServer(t, func(int32) string { return "noid:creating" })
 	client := newKapsuleClientForTest(t, srv)
 	client.nodePollInterval = time.Millisecond
 
-	_, err := client.WaitForNodeReady(context.Background(), "pool-uuid", 50*time.Millisecond)
+	_, err := client.WaitForNodeLaunched(context.Background(), "pool-uuid", 50*time.Millisecond)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("want context.DeadlineExceeded, got %v", err)
 	}
@@ -322,7 +341,7 @@ func TestWaitForNodeReady_TimesOut(t *testing.T) {
 
 // Regression test for the PR #23 review: a transient ListNodes failure
 // (429 / 5xx) must not abort the wait — it is logged and polling continues.
-func TestWaitForNodeReady_RetriesTransientListErrors(t *testing.T) {
+func TestWaitForNodeLaunched_RetriesTransientListErrors(t *testing.T) {
 	srv, calls := nodesServer(t, func(call int32) string {
 		switch call {
 		case 1:
@@ -330,17 +349,17 @@ func TestWaitForNodeReady_RetriesTransientListErrors(t *testing.T) {
 		case 2:
 			return "http:429"
 		case 3:
-			return "creating"
+			return "noid:creating"
 		default:
-			return "ready"
+			return "starting"
 		}
 	})
 	client := newKapsuleClientForTest(t, srv)
 	client.nodePollInterval = time.Millisecond
 
-	node, err := client.WaitForNodeReady(context.Background(), "pool-uuid", time.Minute)
+	node, err := client.WaitForNodeLaunched(context.Background(), "pool-uuid", time.Minute)
 	if err != nil {
-		t.Fatalf("WaitForNodeReady must survive 503/429, got %v", err)
+		t.Fatalf("WaitForNodeLaunched must survive 503/429, got %v", err)
 	}
 	if node == nil || node.Name != "scw-karp-node" {
 		t.Fatalf("unexpected node %+v", node)
@@ -351,12 +370,12 @@ func TestWaitForNodeReady_RetriesTransientListErrors(t *testing.T) {
 }
 
 // A permanent ListNodes failure (4xx other than 429) still aborts at once.
-func TestWaitForNodeReady_PermanentListErrorAborts(t *testing.T) {
+func TestWaitForNodeLaunched_PermanentListErrorAborts(t *testing.T) {
 	srv, calls := nodesServer(t, func(int32) string { return "http:403" })
 	client := newKapsuleClientForTest(t, srv)
 	client.nodePollInterval = time.Millisecond
 
-	_, err := client.WaitForNodeReady(context.Background(), "pool-uuid", time.Minute)
+	_, err := client.WaitForNodeLaunched(context.Background(), "pool-uuid", time.Minute)
 	if err == nil {
 		t.Fatal("expected an error on 403")
 	}
@@ -367,12 +386,12 @@ func TestWaitForNodeReady_PermanentListErrorAborts(t *testing.T) {
 
 // Transient errors until the deadline surface as a timeout carrying the last
 // error, not as the transient error itself.
-func TestWaitForNodeReady_TransientErrorsUntilTimeout(t *testing.T) {
+func TestWaitForNodeLaunched_TransientErrorsUntilTimeout(t *testing.T) {
 	srv, _ := nodesServer(t, func(int32) string { return "http:502" })
 	client := newKapsuleClientForTest(t, srv)
 	client.nodePollInterval = time.Millisecond
 
-	_, err := client.WaitForNodeReady(context.Background(), "pool-uuid", 50*time.Millisecond)
+	_, err := client.WaitForNodeLaunched(context.Background(), "pool-uuid", 50*time.Millisecond)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("want context.DeadlineExceeded, got %v", err)
 	}

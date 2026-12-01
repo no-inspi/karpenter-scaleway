@@ -13,12 +13,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/no-inspi/karpenter-scaleway/pkg/instancetype"
 	"github.com/no-inspi/karpenter-scaleway/pkg/scaleway"
 
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
 	k8s "github.com/scaleway/scaleway-sdk-go/api/k8s/v1"
 	"github.com/scaleway/scaleway-sdk-go/scw"
+	corev1 "k8s.io/api/core/v1"
 	karpcp "sigs.k8s.io/karpenter/pkg/cloudprovider"
 )
 
@@ -380,5 +382,86 @@ func TestCleanup_StuckPoolTerminatesEveryInstance(t *testing.T) {
 	bk.reaper.wait()
 	if servers.isAlive(testInstanceID) || servers.isAlive(other) {
 		t.Fatalf("both instances must be terminated, calls=%v", servers.calls())
+	}
+}
+
+func TestLoadCreateTimeout(t *testing.T) {
+	cases := []struct {
+		env  string
+		want time.Duration
+	}{
+		{"", defaultCreateTimeout},
+		{"2m30s", 150 * time.Second},
+		{"10m", maxCreateTimeout},
+		{"garbage", defaultCreateTimeout},
+		{"-1m", defaultCreateTimeout},
+	}
+	for _, c := range cases {
+		t.Setenv(envCreateTimeout, c.env)
+		if got := LoadCreateTimeout(logr.Discard()); got != c.want {
+			t.Errorf("KAPSULE_CREATE_TIMEOUT=%q: got %s, want %s", c.env, got, c.want)
+		}
+	}
+}
+
+// Create waits for the Instance (providerID), bounded by the configured
+// createTimeout, and hands the NodeClaim back without waiting for Ready.
+func TestCreate_ReturnsOnceInstanceExists(t *testing.T) {
+	api := creationErrorAPI()
+	var gotTimeout time.Duration
+	api.waitForNodeFn = func(_ context.Context, poolID string, timeout time.Duration) (*scaleway.KapsuleNode, error) {
+		gotTimeout = timeout
+		return &scaleway.KapsuleNode{ID: "n-1", PoolID: poolID, ProviderID: testProviderID, Status: k8s.NodeStatusStarting}, nil
+	}
+	bk, _ := newCleanupBackend(t, api, newFakeServers(testInstanceID))
+	bk.createTimeout = 90 * time.Second
+
+	out, err := bk.Create(context.Background(), mkNCForCreate("nc-ok", ceType, ceZone))
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if out.Status.ProviderID != testProviderID {
+		t.Fatalf("providerID = %q, want %q", out.Status.ProviderID, testProviderID)
+	}
+	if gotTimeout != 90*time.Second {
+		t.Fatalf("wait timeout = %s, want the configured 90s", gotTimeout)
+	}
+	bk.reaper.wait()
+	if calls := api.deleteCalls(); len(calls) != 0 {
+		t.Fatalf("a launched NodeClaim's pool must not be deleted, got %v", calls)
+	}
+	if bk.breaker.IsOpen() {
+		t.Fatal("a successful Create must not trip the breaker")
+	}
+}
+
+// Create returns before the Node exists, so the NodeClaim must carry the
+// instance type's capacity: with an empty Allocatable, Karpenter sees the
+// in-flight node as full and launches more NodeClaims for the same pods.
+func TestCreate_SetsCapacityAndAllocatable(t *testing.T) {
+	api := creationErrorAPI()
+	api.waitForNodeFn = func(_ context.Context, poolID string, _ time.Duration) (*scaleway.KapsuleNode, error) {
+		return &scaleway.KapsuleNode{ID: "n-1", PoolID: poolID, ProviderID: testProviderID, Status: k8s.NodeStatusCreating}, nil
+	}
+	bk, _ := newCleanupBackend(t, api, newFakeServers(testInstanceID))
+
+	out, err := bk.Create(context.Background(), mkNCForCreate("nc-cap", ceType, ceZone))
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	want := instancetype.Lookup(ceType)
+	if want == nil {
+		t.Fatalf("precondition: %s must be in the catalog", ceType)
+	}
+	for _, res := range []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory, corev1.ResourcePods, corev1.ResourceEphemeralStorage} {
+		if q := out.Status.Allocatable[res]; q.IsZero() {
+			t.Errorf("Allocatable[%s] is empty: %v", res, out.Status.Allocatable)
+		}
+		if q := out.Status.Capacity[res]; q.IsZero() {
+			t.Errorf("Capacity[%s] is empty: %v", res, out.Status.Capacity)
+		}
+	}
+	if a, c := out.Status.Allocatable[corev1.ResourceMemory], out.Status.Capacity[corev1.ResourceMemory]; a.Cmp(c) >= 0 {
+		t.Errorf("allocatable memory %s must be below capacity %s (overhead)", a.String(), c.String())
 	}
 }

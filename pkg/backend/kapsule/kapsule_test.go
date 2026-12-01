@@ -169,11 +169,14 @@ func (f *fakeKapsule) deleteCalls() []string {
 	defer f.mu.Unlock()
 	return append([]string(nil), f.deletePoolCalls...)
 }
-func (f *fakeKapsule) WaitForNodeReady(ctx context.Context, poolID string, timeout time.Duration) (*scaleway.KapsuleNode, error) {
-	if f.waitForNodeFn != nil {
-		return f.waitForNodeFn(ctx, poolID, timeout)
+func (f *fakeKapsule) WaitForNodeLaunched(ctx context.Context, poolID string, timeout time.Duration) (*scaleway.KapsuleNode, error) {
+	f.mu.Lock()
+	fn := f.waitForNodeFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, poolID, timeout)
 	}
-	return nil, errors.New("WaitForNodeReady not used")
+	return nil, errors.New("WaitForNodeLaunched not used")
 }
 func (f *fakeKapsule) ListPools(_ context.Context) ([]*scaleway.KapsulePool, error) {
 	f.mu.Lock()
