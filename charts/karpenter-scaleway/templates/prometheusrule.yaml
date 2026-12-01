@@ -93,6 +93,46 @@ spec:
             summary: Kapsule pool quota threshold reached
             description: The controller is rejecting NodeClaim creations because the cluster reached KAPSULE_POOL_QUOTA_THRESHOLD. No new Kapsule nodes can be provisioned.
         {{- end }}
+        {{- if not (has "KarpenterScalewayCreateCircuitOpen" $disabled) }}
+        - alert: KarpenterScalewayCreateCircuitOpen
+          expr: max(karpenter_scaleway_create_circuit_open{ {{- $sel -}} }) > 0
+          for: 1m
+          labels:
+            severity: critical
+            {{- with $extraLabels }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          annotations:
+            summary: Kapsule pool creation stopped by the circuit breaker
+            description: {{ `'The create circuit breaker is open: no Kapsule pool will be created and pending pods stay Pending. Read the reason in kubectl -n ` }}{{ .Release.Namespace }}{{ ` get configmap ` }}{{ include "karpenter-scaleway.circuitConfigMapName" . }}{{ ` -o yaml, check the Kapsule pools and instances, then resume with kubectl -n ` }}{{ .Release.Namespace }}{{ ` annotate configmap ` }}{{ include "karpenter-scaleway.circuitConfigMapName" . }}{{ ` karpenter.scaleway.com/reset=true.'` }}
+        {{- end }}
+        {{- if not (has "KarpenterScalewayPoolsStuckDeleting" $disabled) }}
+        # Only the leader runs the garbage collector that refreshes this
+        # gauge; standby replicas export 0.
+        - alert: KarpenterScalewayPoolsStuckDeleting
+          expr: max(karpenter_scaleway_kapsule_pool_deleting_oldest_seconds{ {{- $sel -}} }) > {{ $t.poolDeletingSeconds }}
+          for: 5m
+          labels:
+            severity: warning
+            {{- with $extraLabels }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          annotations:
+            summary: Kapsule pools stuck in deleting
+            description: {{ `'A karpenter-managed Kapsule pool has been in the deleting status for {{ $value | humanizeDuration }}. The controller terminates the Instances of such pools itself (see karpenter_scaleway_kapsule_gc_actions_total), but the pools keep counting against the cluster pool quota until Scaleway removes them: open a Scaleway support ticket with the pool IDs (scw k8s pool list cluster-id=... status=deleting).'` }}
+        {{- end }}
+        {{- if not (has "KarpenterScalewayInstancesTerminatedDirectly" $disabled) }}
+        - alert: KarpenterScalewayInstancesTerminatedDirectly
+          expr: sum(increase(karpenter_scaleway_kapsule_instances_terminated_total{ {{- $sel -}} }[1h])) > 0
+          labels:
+            severity: warning
+            {{- with $extraLabels }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          annotations:
+            summary: Instances terminated outside their Kapsule pool
+            description: {{ `'{{ $value | humanize }} Instance(s) had to be terminated through the Instance API in the last hour because deleting their Kapsule pool did not remove them. The safety net worked, but Scaleway is leaving pools behind: check the controller logs (terminating instance directly) and the pool states.'` }}
+        {{- end }}
         {{- if not (has "KarpenterScalewayNodeClaimNotReady" $disabled) }}
         - alert: KarpenterScalewayNodeClaimNotReady
           expr: |-

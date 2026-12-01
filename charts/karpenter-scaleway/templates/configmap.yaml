@@ -18,6 +18,44 @@ data:
   SCW_FORCE_BACKEND: {{ .Values.forceBackend | quote }}
   LOG_LEVEL: {{ .Values.logLevel | quote }}
   CIRCUIT_CONFIGMAP_NAME: {{ include "karpenter-scaleway.circuitConfigMapName" . | quote }}
+  {{- with .Values.kapsule }}
+  {{- with .poolQuota }}
+  KAPSULE_POOL_QUOTA: {{ . | quote }}
+  {{- end }}
+  {{- with .poolQuotaThreshold }}
+  KAPSULE_POOL_QUOTA_THRESHOLD: {{ . | quote }}
+  {{- end }}
+  {{- with .createTimeout }}
+  KAPSULE_CREATE_TIMEOUT: {{ . | quote }}
+  {{- end }}
+  {{- with .circuitBreaker }}
+  {{- with .maxUnhealthyPools }}
+  KAPSULE_CIRCUIT_MAX_UNHEALTHY_POOLS: {{ . | quote }}
+  {{- end }}
+  {{- with .maxPoolCreations }}
+  KAPSULE_CIRCUIT_MAX_POOL_CREATIONS: {{ . | quote }}
+  {{- end }}
+  {{- with .window }}
+  KAPSULE_CIRCUIT_WINDOW: {{ . | quote }}
+  {{- end }}
+  {{- with .unhealthyAfter }}
+  KAPSULE_CIRCUIT_UNHEALTHY_AFTER: {{ . | quote }}
+  {{- end }}
+  {{- end }}
+  {{- with .gc }}
+  KAPSULE_GC_ENABLED: {{ ne .enabled false | quote }}
+  KAPSULE_GC_DRY_RUN: {{ .dryRun | default false | quote }}
+  {{- with .interval }}
+  KAPSULE_GC_INTERVAL: {{ . | quote }}
+  {{- end }}
+  {{- with .orphanGracePeriod }}
+  KAPSULE_GC_ORPHAN_GRACE: {{ . | quote }}
+  {{- end }}
+  {{- with .deletingGracePeriod }}
+  KAPSULE_GC_DELETING_GRACE: {{ . | quote }}
+  {{- end }}
+  {{- end }}
+  {{- end }}
   {{- with .Values.scaleway.kosmos.poolID }}
   SCW_KOSMOS_POOL_ID: {{ . | quote }}
   {{- end }}

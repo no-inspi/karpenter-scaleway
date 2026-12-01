@@ -19,7 +19,11 @@ and read the known issues there first.
 
   Permission sets validated on Kapsule, scoped to the cluster's project:
   - `KubernetesFullAccess`: create, list and delete pools; read the cluster.
-  - `InstancesReadOnly`: server types and stock availability.
+  - `InstancesFullAccess`: server types and stock availability, and
+    terminating the Instance of a pool Scaleway leaves stuck in `deleting`
+    (otherwise that Instance keeps running and billing outside the cluster).
+  - `BlockStorageFullAccess`: deleting the Block Storage root volume of
+    such an Instance.
   - `MarketplaceReadOnly` if the console offers it (image label
     resolution; the endpoint is public and usually works without it).
 

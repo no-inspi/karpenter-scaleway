@@ -55,6 +55,48 @@ forceBackend: ""
 
 logLevel: info
 
+# Kapsule backend tuning. Empty values keep the controller defaults (shown
+# in brackets). Durations use Go syntax (90s, 15m, 4h).
+kapsule:
+  # Scaleway pools-per-cluster limit [150] (KAPSULE_POOL_QUOTA).
+  poolQuota: ""
+  # Create is refused once the cluster holds this many pools [140]
+  # (KAPSULE_POOL_QUOTA_THRESHOLD).
+  poolQuotaThreshold: ""
+  # Max wait in Create for the node's Instance to exist (providerID) [3m],
+  # capped at 4m to stay under Karpenter's 5m launch timeout
+  # (KAPSULE_CREATE_TIMEOUT).
+  createTimeout: ""
+  # Create circuit breaker: once open, no pool is created until an operator
+  # annotates the <release>-create-circuit ConfigMap with
+  # karpenter.scaleway.com/reset=true. It opens on any failed Create, on
+  # 2 node creation_error in a row, and on the thresholds below.
+  circuitBreaker:
+    # Karpenter pools out of "ready" for longer than unhealthyAfter [3].
+    maxUnhealthyPools: ""
+    # Pool creations allowed per window [10 per 4h].
+    maxPoolCreations: ""
+    window: ""
+    # How long a pool may stay scaling/deleting before it counts as
+    # unhealthy [15m].
+    unhealthyAfter: ""
+  # Garbage collector for orphan pools and pools stuck in "deleting".
+  gc:
+    enabled: true
+    # Log and count the actions without performing them.
+    dryRun: false
+    # Time between passes [2m].
+    interval: ""
+    # Minimum age of a pool without NodeClaim before it is deleted [10m].
+    orphanGracePeriod: ""
+    # Time in "deleting" after which a still-running Instance is terminated
+    # directly [10m].
+    deletingGracePeriod: ""
+
+# Extra environment variables for the controller container (list of
+# EnvVar), e.g. [{name: KAPSULE_CIRCUIT_UNHEALTHY_AFTER, value: 20m}].
+extraEnv: []
+
 leaderElection:
   enabled: true
 
@@ -104,6 +146,9 @@ prometheusRule:
     nodeClaimNotReadySeconds: 900
     # Pricing is refreshed every 12h; alert after two missed refreshes.
     pricingStaleSeconds: 86400
+    # How long a Kapsule pool may stay in "deleting" before
+    # KarpenterScalewayPoolsStuckDeleting fires.
+    poolDeletingSeconds: 900
   # Extra raw Prometheus rules appended to the group.
   additionalRules: []
 

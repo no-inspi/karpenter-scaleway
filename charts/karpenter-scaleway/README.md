@@ -64,6 +64,16 @@ For a Kosmos cluster, additionally pass:
 | `scaleway.kosmos.agentURL` | `""` | Override the k8s-agent download URL. |
 | `forceBackend` | `""` | `""` = auto, `"kapsule"`, `"kosmos"`. |
 | `logLevel` | `info` | |
+| `kapsule.poolQuota` | `""` (150) | Scaleway pools-per-cluster limit (`KAPSULE_POOL_QUOTA`). |
+| `kapsule.poolQuotaThreshold` | `""` (140) | Create is refused at this many pools in the cluster (`KAPSULE_POOL_QUOTA_THRESHOLD`). |
+| `kapsule.createTimeout` | `""` (3m) | Max wait in Create for the node's Instance to exist; capped at 4m (Karpenter's launch timeout is 5m). |
+| `kapsule.circuitBreaker.maxUnhealthyPools` | `""` (3) | Open the create circuit breaker when this many Karpenter pools stay out of `ready` longer than `unhealthyAfter`. |
+| `kapsule.circuitBreaker.maxPoolCreations` / `window` | `""` (10 / 4h) | Open the breaker when more pools are created within the window. |
+| `kapsule.circuitBreaker.unhealthyAfter` | `""` (15m) | How long a pool may stay `scaling`/`deleting` before it counts as unhealthy. |
+| `kapsule.gc.enabled` | `true` | Garbage collector for orphan pools and pools stuck in `deleting`. |
+| `kapsule.gc.dryRun` | `false` | Log and count GC actions without performing them. |
+| `kapsule.gc.interval` / `orphanGracePeriod` / `deletingGracePeriod` | `""` (2m / 10m / 10m) | GC pass interval, minimum age of an orphan pool, time in `deleting` before the Instance is terminated directly. |
+| `extraEnv` | `[]` | Extra `EnvVar`s for the controller container. |
 | `leaderElection.enabled` | `true` | |
 | `metrics.port` | `8080` | |
 | `probes.port` | `8081` | |
@@ -116,6 +126,9 @@ would fire permanently.
 | `KarpenterScalewayNodeClaimCreationErrors` | warning | ≥ `thresholds.creationErrors` creations with `outcome=fail\|rejected` over `thresholds.creationErrorsWindow` (`karpenter_scaleway_nodeclaim_provisioning_duration_seconds`). `rejected` = any preflight refusal (NodeClass not found, zone not allowed, Kapsule quota threshold); `fail` = Scaleway call or wait-for-Ready failed. |
 | `KarpenterScalewayPoolQuotaNearLimit` | warning | `karpenter_scaleway_kapsule_pool_quota_remaining` below `thresholds.poolQuotaRemaining` (Kapsule only). |
 | `KarpenterScalewayPoolQuotaRejections` | warning | `karpenter_scaleway_kapsule_pool_quota_rejections_total` increased in the last 15m (held 5m): Creates are being refused by the quota threshold. |
+| `KarpenterScalewayCreateCircuitOpen` | critical | `karpenter_scaleway_create_circuit_open` is 1 for 1m: Kapsule pool creation is stopped until an operator resets the breaker (see below). |
+| `KarpenterScalewayPoolsStuckDeleting` | warning | `karpenter_scaleway_kapsule_pool_deleting_oldest_seconds` above `thresholds.poolDeletingSeconds` (900) for 5m: Scaleway left a pool in `deleting`. Its Instance is terminated by the controller, but the pool still counts against the quota. |
+| `KarpenterScalewayInstancesTerminatedDirectly` | warning | `karpenter_scaleway_kapsule_instances_terminated_total` increased in the last hour: an Instance survived its pool and had to be terminated through the Instance API. |
 | `KarpenterScalewayNodeClaimNotReady` | warning | A NodeClaim has had `Ready != True` for more than `thresholds.nodeClaimNotReadySeconds` (`operator_nodeclaim_status_condition_current_status_seconds`). |
 | `KarpenterScalewayPricingStale` | warning | `karpenter_scaleway_pricing_last_update_seconds_ago` on the leader above `thresholds.pricingStaleSeconds`. |
 
@@ -130,11 +143,38 @@ estimated hourly cost (`karpenter_nodepools_cost_total`, EUR/h from Scaleway
 list prices, not a billing source), disruption events and decisions,
 Create outcomes and latency, Kapsule pool usage and pricing freshness.
 
+### Create circuit breaker (Kapsule)
+
+Each Kapsule NodeClaim is a billed pool. To stop a failing provisioning
+loop from piling up pools and Instances, the controller stops creating
+pools as soon as one of these happens:
+
+- a Create fails after (or while) calling Scaleway, whatever the reason,
+  except a single node `creation_error`;
+- 2 node `creation_error` in a row (a successful Create resets the count);
+- `kapsule.circuitBreaker.maxUnhealthyPools` Karpenter pools stay out of
+  `ready` longer than `unhealthyAfter`;
+- more than `maxPoolCreations` pools are created within `window`;
+- a launched NodeClaim is deleted without ever registering.
+
+While it is open, Create is refused before any Scaleway call and pods stay
+Pending. The state lives in the `<release>-create-circuit` ConfigMap
+(created by the controller, kept across restarts and upgrades). To resume
+after checking the pools and Instances:
+
+```sh
+kubectl -n <namespace> get configmap <release>-create-circuit -o yaml   # reason, detail, openedAt
+kubectl -n <namespace> annotate configmap <release>-create-circuit karpenter.scaleway.com/reset=true
+```
+
+Pools stuck in `deleting` for longer than `unhealthyAfter` reopen it
+immediately: they have to be removed by Scaleway first.
+
 ## RBAC
 
 The chart creates a `ClusterRole` (nodes, pods, NodeClaim/NodePool/ScalewayNodeClass)
 and a namespace-scoped `Role` (leases, secrets, configmaps in the release
-namespace). No wildcards — see [templates/rbac.yaml](templates/rbac.yaml).
+namespace, plus create/update of the circuit breaker ConfigMap). No wildcards — see [templates/rbac.yaml](templates/rbac.yaml).
 
 ## CRDs
 

@@ -62,6 +62,9 @@ spec:
                   name: {{ include "karpenter-scaleway.secretName" . }}
                   key: SCW_KOSMOS_API_KEY
             {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           envFrom:
             - configMapRef:
                 name: {{ include "karpenter-scaleway.fullname" . }}

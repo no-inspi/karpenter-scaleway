@@ -2,6 +2,43 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Kapsule: a failed or timed-out Create no longer deletes a pool that
+  Scaleway is still provisioning. Such deletions could leave the pool and
+  node stuck in `deleting` while the Instance kept running, outside the
+  cluster and billed. The pool is now deleted once it settles; if it never
+  settles, or stays stuck in `deleting`, its Instance is terminated
+  directly (with its Block Storage volume and flexible IPs).
+- Kapsule: Delete returns `NodeClaimNotFound` only once the Instance is
+  verified gone, instead of right after `DeletePool`.
+- Kapsule: Create no longer adopts a pool of a previous attempt that is
+  being deleted.
+
+### Added
+
+- Kapsule create circuit breaker: pool creation stops after a failed
+  Create, 2 node `creation_error` in a row, too many unhealthy pools or too
+  many creations in a window, until an operator resets it. Alert
+  `KarpenterScalewayCreateCircuitOpen`.
+- Kapsule garbage collector for orphan pools and pools stuck in
+  `deleting` (`kapsule.gc.*`), with pool status metrics and the
+  `KarpenterScalewayPoolsStuckDeleting` and
+  `KarpenterScalewayInstancesTerminatedDirectly` alerts.
+- Chart values `kapsule.poolQuota`, `kapsule.poolQuotaThreshold`,
+  `kapsule.createTimeout`, `kapsule.circuitBreaker.*`, `kapsule.gc.*` and
+  `extraEnv`.
+
+### Changed
+
+- Kapsule: Create returns as soon as the node's Instance exists
+  (providerID known) instead of waiting for the node to be Ready; node
+  registration is left to Karpenter (15 min). The wait is bounded by
+  `KAPSULE_CREATE_TIMEOUT` (default 3m, max 4m) instead of a fixed 4m.
+- The Kapsule API key now needs `InstancesFullAccess` and
+  `BlockStorageFullAccess` (in addition to `KubernetesFullAccess`) to
+  terminate Instances left behind by stuck pools.
+
 ## [0.4.9] — 2026-11-17 (Scaleway CSI zone label)
 
 ### Fixed

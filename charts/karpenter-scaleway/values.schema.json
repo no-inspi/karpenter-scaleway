@@ -38,6 +38,34 @@
     },
     "forceBackend": {"type": "string", "enum": ["", "kapsule", "kosmos"]},
     "logLevel": {"type": "string", "enum": ["debug", "info", "warn", "error"]},
+    "kapsule": {
+      "type": "object",
+      "properties": {
+        "poolQuota": {"type": ["integer", "string"], "pattern": "^[0-9]*$"},
+        "poolQuotaThreshold": {"type": ["integer", "string"], "pattern": "^[0-9]*$"},
+        "createTimeout": {"type": "string", "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|ms|s|m|h))*$"},
+        "circuitBreaker": {
+          "type": "object",
+          "properties": {
+            "maxUnhealthyPools": {"type": ["integer", "string"], "pattern": "^[0-9]*$"},
+            "maxPoolCreations": {"type": ["integer", "string"], "pattern": "^[0-9]*$"},
+            "window": {"type": "string", "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|ms|s|m|h))*$"},
+            "unhealthyAfter": {"type": "string", "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|ms|s|m|h))*$"}
+          }
+        },
+        "gc": {
+          "type": "object",
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "dryRun": {"type": "boolean"},
+            "interval": {"type": "string", "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|ms|s|m|h))*$"},
+            "orphanGracePeriod": {"type": "string", "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|ms|s|m|h))*$"},
+            "deletingGracePeriod": {"type": "string", "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|ms|s|m|h))*$"}
+          }
+        }
+      }
+    },
+    "extraEnv": {"type": "array", "items": {"type": "object", "required": ["name"]}},
     "leaderElection": {
       "type": "object",
       "properties": {"enabled": {"type": "boolean"}}
@@ -73,7 +101,8 @@
             "creationErrorsWindow": {"type": "string"},
             "poolQuotaRemaining": {"type": "integer"},
             "nodeClaimNotReadySeconds": {"type": "integer", "minimum": 1},
-            "pricingStaleSeconds": {"type": "integer", "minimum": 1}
+            "pricingStaleSeconds": {"type": "integer", "minimum": 1},
+            "poolDeletingSeconds": {"type": "integer", "minimum": 1}
           }
         },
         "additionalRules": {"type": "array"}
