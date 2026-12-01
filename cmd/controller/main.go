@@ -114,6 +114,15 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Backends with background work (the Kapsule pool garbage collector)
+	// implement manager.Runnable; the manager runs them on the leader only.
+	if r, ok := bk.(manager.Runnable); ok {
+		if err := op.Manager.Add(r); err != nil {
+			logger.Error(err, "registering backend background loop")
+			os.Exit(1)
+		}
+	}
+
 	cp := cloudprovider.New(bk, logger.WithName("cloudprovider"))
 	clusterState := state.NewCluster(op.Clock, op.GetClient(), cp)
 

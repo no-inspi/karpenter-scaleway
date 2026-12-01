@@ -77,6 +77,11 @@ type Options struct {
 	// CreateTimeout bounds the wait for the node's Instance in Create.
 	// Zero gives defaultCreateTimeout; capped at maxCreateTimeout.
 	CreateTimeout time.Duration
+	// GC configures the pool garbage collector (run through Start).
+	GC GCConfig
+	// ClusterID lets the GC find the cluster's Instances by their Kapsule
+	// tag. Empty disables the instance sweep.
+	ClusterID string
 	// Breaker stops pool creation after a failure. Nil gets an in-memory
 	// breaker with the default thresholds.
 	Breaker *Breaker
@@ -103,6 +108,9 @@ type Kapsule struct {
 	// reported to the breaker.
 	recordedMu sync.Mutex
 	recorded   map[string]struct{}
+
+	gc        GCConfig
+	clusterID string
 }
 
 // New validates Options and returns a ready-to-use Kapsule backend. A zero
@@ -149,6 +157,8 @@ func New(opts Options) (*Kapsule, error) {
 
 		unavailable: newUnavailableOfferings(),
 		recorded:    map[string]struct{}{},
+		gc:          opts.GC.withDefaults(),
+		clusterID:   opts.ClusterID,
 	}
 	k.reaper = newReaper(k)
 	return k, nil
