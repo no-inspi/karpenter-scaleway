@@ -475,3 +475,29 @@ func TestBreaker_ResetRequestSurvivesOtherSaves(t *testing.T) {
 		t.Fatalf("the reset must still apply, got %v", err)
 	}
 }
+
+// Review finding: deleting a NodeClaim on purpose while its node is still
+// booting (kubectl delete, NodePool removed) is not a provisioning failure.
+func TestDelete_EarlyUnregisteredDeletionDoesNotTrip(t *testing.T) {
+	bk := newKapsule(t, &fakeKapsule{}, fake.NewClientBuilder().WithScheme(newScheme(t)).Build())
+	nc := &karpv1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Name: "nc-young",
+		CreationTimestamp: metav1.NewTime(time.Now().Add(-3 * time.Minute)),
+		Annotations:       map[string]string{PoolIDAnnotationKey: "pool-1"}}}
+	nc.Status.ProviderID = "scaleway://instance/fr-par-1/11111111-1111-1111-1111-111111111111"
+	_ = bk.Delete(context.Background(), nc)
+	if bk.breaker.IsOpen() {
+		t.Fatal("a NodeClaim deleted 3 minutes after launch must not trip the breaker")
+	}
+}
+
+func TestDelete_RegistrationTimeoutTripsBreaker(t *testing.T) {
+	bk := newKapsule(t, &fakeKapsule{}, fake.NewClientBuilder().WithScheme(newScheme(t)).Build())
+	nc := &karpv1.NodeClaim{ObjectMeta: metav1.ObjectMeta{Name: "nc-timeout",
+		CreationTimestamp: metav1.NewTime(time.Now().Add(-16 * time.Minute)),
+		Annotations:       map[string]string{PoolIDAnnotationKey: "pool-1"}}}
+	nc.Status.ProviderID = "scaleway://instance/fr-par-1/11111111-1111-1111-1111-111111111111"
+	_ = bk.Delete(context.Background(), nc)
+	if !bk.breaker.IsOpen() {
+		t.Fatal("an unregistered NodeClaim deleted after the registration timeout must trip the breaker")
+	}
+}
