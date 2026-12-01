@@ -141,7 +141,8 @@ Recommended IAM application permissions on the target project (least-privilege w
 - `KubernetesFullAccess` — create/destroy Kapsule and Kosmos clusters.
 - `IAMManager` — provision per-run controller IAM apps with `expires_at = apply_time + 6h`.
 - `VPCFullAccess` — Kapsule/Kosmos VPC + private network.
-- `InstancesFullAccess` — Kosmos worker instances.
+- `InstancesFullAccess` — Kosmos worker instances; Kapsule instances left behind by a pool stuck in `deleting`.
+- `BlockStorageFullAccess` — root volumes of those Kapsule instances.
 - `IPAMFullAccess` — IP allocations on Kapsule pools.
 
 Use a **dedicated CI IAM application** (not your personal key) so it can be rotated/revoked independently. The harness then derives a *second*, scoped, 6h-TTL key per run for the controller itself.

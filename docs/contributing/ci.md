@@ -85,8 +85,8 @@ cron and the tag trigger are disabled.
 Required secrets: `SCW_ACCESS_KEY`, `SCW_SECRET_KEY`,
 `SCW_DEFAULT_ORGANIZATION_ID`, `SCW_DEFAULT_PROJECT_ID`, and optionally
 `SCW_CR_TOKEN`. The key must be scoped to a dedicated CI project with
-`KubernetesFullAccess`, `InstancesFullAccess`, `IPAMFullAccess` and
-`VPCFullAccess`. See [test/e2e/README.md](../../test/e2e/README.md).
+`KubernetesFullAccess`, `InstancesFullAccess`, `BlockStorageFullAccess`,
+`IPAMFullAccess` and `VPCFullAccess`. See [test/e2e/README.md](../../test/e2e/README.md).
 
 ### `.github/workflows/cleanup-zombies.yml` (manual only)
 

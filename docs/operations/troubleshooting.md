@@ -114,6 +114,33 @@ Changing the template marks the existing nodes as drifted, so apply it
 when the NodePool is empty or accept a rolling replacement. Seen on the
 pprod cluster on 2026-11-12, fixed by this setting on 2026-11-13.
 
+## 8c. Pods stay Pending, logs say `stopped by circuit breaker`
+
+The Kapsule create circuit breaker is open (alert
+`KarpenterScalewayCreateCircuitOpen`): a pool creation failed, or pools
+are piling up, and the controller refuses to create more until someone
+looks. Read why:
+
+```sh
+kubectl -n <ns> get configmap <release>-create-circuit -o jsonpath='{.data}'
+scw k8s pool list cluster-id=$SCW_CLUSTER_ID -o json | jq -r '.[] | select(.tags[]? == "karpenter-managed") | [.id, .status, .updated_at] | @tsv'
+```
+
+Fix the cause (quota, stock, image, Scaleway incident), make sure no pool
+is stuck, then resume with
+`kubectl -n <ns> annotate configmap <release>-create-circuit karpenter.scaleway.com/reset=true`.
+
+## 8d. Kapsule pools stuck in `deleting`
+
+Scaleway sometimes never finishes deleting a pool deleted while it was
+still provisioning. The controller no longer does that, and it terminates
+the Instance of any karpenter pool stuck in `deleting` for more than
+`kapsule.gc.deletingGracePeriod` (metric
+`karpenter_scaleway_kapsule_gc_actions_total{action="terminate_instance"}`),
+so the Instance stops billing. The pool itself can only be removed by
+Scaleway support; until then it counts against the cluster pool quota and
+keeps `KarpenterScalewayPoolsStuckDeleting` firing.
+
 ## 9. Reading the conditions
 
 ```sh
