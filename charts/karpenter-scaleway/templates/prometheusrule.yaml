@@ -109,8 +109,10 @@ spec:
         {{- if not (has "KarpenterScalewayPoolsStuckDeleting" $disabled) }}
         # Only the leader runs the garbage collector that refreshes this
         # gauge; standby replicas export 0.
+        {{- /* The default covers `helm upgrade --reuse-values` from 0.4.9,
+        which keeps the old chart's values.yaml where the key is missing. */}}
         - alert: KarpenterScalewayPoolsStuckDeleting
-          expr: max(karpenter_scaleway_kapsule_pool_deleting_oldest_seconds{ {{- $sel -}} }) > {{ $t.poolDeletingSeconds }}
+          expr: max(karpenter_scaleway_kapsule_pool_deleting_oldest_seconds{ {{- $sel -}} }) > {{ $t.poolDeletingSeconds | default 900 }}
           for: 5m
           labels:
             severity: warning
