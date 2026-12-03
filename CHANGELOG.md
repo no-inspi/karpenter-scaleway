@@ -1,5 +1,17 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- Chart: `helm upgrade --reuse-values` from 0.4.9 failed with "Rules are
+  not valid": the `KarpenterScalewayPoolsStuckDeleting` threshold rendered
+  empty, because `--reuse-values` keeps the previous chart's defaults. The
+  template now falls back to 900s, and the GC settings are always written
+  to the ConfigMap. CI checks that the chart renders the same with the
+  last release's `values.yaml`. The docs now use
+  `--reset-then-reuse-values`.
+
 ## [0.4.10] — 2026-12-03 (Kapsule orphan Instances)
 
 ### Fixed

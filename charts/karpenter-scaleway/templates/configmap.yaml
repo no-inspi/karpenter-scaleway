@@ -42,9 +42,13 @@ data:
   KAPSULE_CIRCUIT_UNHEALTHY_AFTER: {{ . | quote }}
   {{- end }}
   {{- end }}
-  {{- with .gc }}
-  KAPSULE_GC_ENABLED: {{ ne .enabled false | quote }}
-  KAPSULE_GC_DRY_RUN: {{ .dryRun | default false | quote }}
+  {{- end }}
+  {{- /* Rendered even without kapsule.gc, which `helm upgrade --reuse-values`
+  from 0.4.9 leaves out: the GC state stays visible in the ConfigMap. */}}
+  {{- $gc := (.Values.kapsule | default dict).gc | default dict }}
+  KAPSULE_GC_ENABLED: {{ ne $gc.enabled false | quote }}
+  KAPSULE_GC_DRY_RUN: {{ $gc.dryRun | default false | quote }}
+  {{- with $gc }}
   {{- with .interval }}
   KAPSULE_GC_INTERVAL: {{ . | quote }}
   {{- end }}
@@ -53,7 +57,6 @@ data:
   {{- end }}
   {{- with .deletingGracePeriod }}
   KAPSULE_GC_DELETING_GRACE: {{ . | quote }}
-  {{- end }}
   {{- end }}
   {{- end }}
   {{- with .Values.scaleway.kosmos.poolID }}

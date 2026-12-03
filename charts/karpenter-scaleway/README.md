@@ -43,6 +43,22 @@ For a Kosmos cluster, additionally pass:
   --set scaleway.kosmos.apiKey=$SCW_KOSMOS_API_KEY
 ```
 
+### Upgrading
+
+Keep your values with `--reset-then-reuse-values` (Helm 3.14+), not
+`--reuse-values`:
+
+```sh
+helm upgrade karpenter-scaleway \
+  oci://rg.fr-par.scw.cloud/karpenter-scaleway/charts/karpenter-scaleway \
+  --version <new version> -n karpenter --reset-then-reuse-values
+```
+
+`--reuse-values` also keeps the defaults of the chart version you upgrade
+from, so the values added since then are missing. The chart falls back to
+defaults in its templates for that case (checked in CI), but
+`--reset-then-reuse-values` gives you the new defaults themselves.
+
 ## Values reference
 
 | Key | Default | Description |
@@ -103,7 +119,7 @@ The `ServiceMonitor` and `PrometheusRule` need the Prometheus Operator CRDs
 (`monitoring.coreos.com/v1`, e.g. kube-prometheus-stack):
 
 ```sh
-helm upgrade karpenter-scaleway ./charts/karpenter-scaleway --reuse-values \
+helm upgrade karpenter-scaleway ./charts/karpenter-scaleway --reset-then-reuse-values \
   --set serviceMonitor.enabled=true \
   --set serviceMonitor.labels.release=kube-prometheus-stack \
   --set prometheusRule.enabled=true \

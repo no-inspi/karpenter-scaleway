@@ -39,6 +39,19 @@ jobs:
       - name: Run golangci-lint via make lint-ci
         run: make lint-ci
 
+  chart:
+    name: Chart (lint, --reuse-values)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the reuse-values check reads the last release tag
+      - uses: azure/setup-helm@v4
+      - name: helm lint
+        run: helm lint charts/karpenter-scaleway --set scaleway.accessKey=lint,scaleway.secretKey=lint
+      - name: Same render with the last release's values.yaml
+        run: hack/check-chart-reuse-values.sh
+
   unit:
     name: Unit tests (race)
     runs-on: ubuntu-latest
