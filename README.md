@@ -215,6 +215,7 @@ for Kosmos), tracked live via
 | Getting started | [docs/getting-started.md](docs/getting-started.md) |
 | `ScalewayNodeClass` API reference | [docs/api/scalewaynodeclass.md](docs/api/scalewaynodeclass.md) |
 | Operations / troubleshooting | [docs/operations/troubleshooting.md](docs/operations/troubleshooting.md) |
+| Metrics reference (stable interface) | [docs/operations/metrics.md](docs/operations/metrics.md) |
 
 ## Versions
 
