@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Docs: `docs/operations/metrics.md` lists every `karpenter_scaleway_*`
+  metric with its type and labels, how to scrape the replicas, and how a
+  metric may change (versioned contract, deprecation window for breaking
+  changes). A unit test fails when the code, the chart alerts or the
+  dashboard disagree with it.
+
 ### Fixed
 
 - Chart: `helm upgrade --reuse-values` from 0.4.9 failed with "Rules are
