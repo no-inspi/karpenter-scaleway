@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.4.10] — 2026-12-03 (Kapsule orphan Instances)
 
 ### Fixed
 
