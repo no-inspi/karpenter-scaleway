@@ -1,8 +1,8 @@
 // Package pricing maintains the live per-zone, per-instance-type EUR/h
 // prices consumed by Karpenter consolidation. The package mirrors
 // karpenter-provider-azure pkg/providers/pricing: embedded baseline at
-// boot, background refresh every 12h, last-known-good fallback on
-// failure.
+// boot, background refresh every 12h (stock availability alone every
+// 5 min), last-known-good fallback on failure.
 package pricing
 
 import (

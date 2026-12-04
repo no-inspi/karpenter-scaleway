@@ -37,7 +37,7 @@ type TypeEntry struct {
 //   - "available" / "scarce" → true (creation expected to succeed)
 //   - "shortage"             → false (creation will be rejected by the API)
 //
-// The runtime pricing refresh re-evaluates this every PricingUpdatePeriod
+// The runtime refresh re-evaluates this every pricing.AvailabilityUpdatePeriod
 // so the catalog baseline is just the boot-time fallback. Karpenter's
 // scheduler filters on this field via OrderByPrice / Compatible — without
 // it, a depleted zone is still selectable and CreateServer rejects

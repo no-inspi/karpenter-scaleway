@@ -15,6 +15,13 @@ import (
 // Scaleway API. Mirrors karpenter-provider-azure's 12h cadence.
 const PricingUpdatePeriod = 12 * time.Hour
 
+// AvailabilityUpdatePeriod is how often stock availability alone is
+// polled between price refreshes. Stock moves within minutes: with the
+// 12h cadence a type in shortage at boot stayed masked for 12h, and a
+// shortage that started after a refresh made Creates fail with
+// creation_error until the circuit breaker opened.
+const AvailabilityUpdatePeriod = 5 * time.Minute
+
 // metricUpdateInterval is how often the staleness gauge is refreshed.
 // Sub-minute so alerts based on lastUpdateAge react promptly when the
 // 12h refresh starts to slip.
@@ -28,6 +35,8 @@ func (p *Provider) Run(ctx context.Context) {
 	}
 	ticker := time.NewTicker(PricingUpdatePeriod)
 	defer ticker.Stop()
+	availTicker := time.NewTicker(AvailabilityUpdatePeriod)
+	defer availTicker.Stop()
 	metricTicker := time.NewTicker(metricUpdateInterval)
 	defer metricTicker.Stop()
 	for {
@@ -39,6 +48,10 @@ func (p *Provider) Run(ctx context.Context) {
 		case <-ticker.C:
 			if err := p.refreshOnce(ctx); err != nil {
 				p.log.Error(err, "pricing refresh failed; keeping previous prices")
+			}
+		case <-availTicker.C:
+			if err := p.refreshAvailability(ctx); err != nil {
+				p.log.Error(err, "availability refresh failed; keeping previous availability")
 			}
 		}
 	}
@@ -56,7 +69,8 @@ func (p *Provider) Run(ctx context.Context) {
 // are issued from the same per-zone goroutine so a transient zone error
 // fails the entire refresh — keeping prices and availability consistent
 // rather than swapping a half-fresh state where the price says "$0.04"
-// but Available is stale from 12h ago.
+// but Available is stale. Between two such refreshes,
+// refreshAvailability updates the stock alone.
 func (p *Provider) refreshOnce(ctx context.Context) error {
 	zones := scaleway.AllZones
 	g, gctx := errgroup.WithContext(ctx)
@@ -69,28 +83,13 @@ func (p *Provider) refreshOnce(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-			availResp, err := p.api.GetServerTypesAvailability(
-				&instance.GetServerTypesAvailabilityRequest{Zone: zone},
-				scw.WithContext(gctx),
-				scw.WithAllPages(),
-			)
+			names := make([]string, 0, len(pm))
+			for name := range pm {
+				names = append(names, name)
+			}
+			am, err := p.zoneAvailability(gctx, zone, names)
 			if err != nil {
 				return err
-			}
-			am := make(map[string]bool, len(pm))
-			for name := range pm {
-				// Default true: a missing entry in the availability response
-				// means "no shortage signal" — same conservative read as the
-				// generator (see cmd/generate-catalog/main.go isAvailable).
-				am[name] = true
-			}
-			for name, a := range availResp.Servers {
-				if a == nil {
-					continue
-				}
-				if a.Availability == instance.ServerTypesAvailabilityShortage {
-					am[name] = false
-				}
 			}
 			priceMaps[i] = pm
 			availMaps[i] = am
@@ -135,5 +134,76 @@ func (p *Provider) refreshOnce(ctx context.Context) error {
 	p.mu.Unlock()
 	refreshTotal.WithLabelValues("success").Inc()
 	lastUpdateAge.Set(0) // reset on success; Run() advances it between ticks.
+	return nil
+}
+
+// zoneAvailability reads the stock of one zone. Every type in names starts
+// available: a missing entry in the availability response means "no
+// shortage signal", the same conservative read as the generator (see
+// cmd/generate-catalog/main.go isAvailable). Only "shortage" masks a type;
+// "scarce" still creates.
+func (p *Provider) zoneAvailability(ctx context.Context, zone scw.Zone, names []string) (map[string]bool, error) {
+	resp, err := p.api.GetServerTypesAvailability(
+		&instance.GetServerTypesAvailabilityRequest{Zone: zone},
+		scw.WithContext(ctx),
+		scw.WithAllPages(),
+	)
+	if err != nil {
+		return nil, err
+	}
+	am := make(map[string]bool, len(names))
+	for _, name := range names {
+		am[name] = true
+	}
+	for name, a := range resp.Servers {
+		if a == nil {
+			continue
+		}
+		if a.Availability == instance.ServerTypesAvailabilityShortage {
+			am[name] = false
+		}
+	}
+	return am, nil
+}
+
+// refreshAvailability polls the stock of every zone in parallel and swaps
+// the availability maps, leaving prices and lastUpdate untouched. The
+// types tracked per zone are the ones already known (catalog baseline or
+// last price refresh). On any zone failure the previous availability is
+// kept, as in refreshOnce.
+func (p *Provider) refreshAvailability(ctx context.Context) error {
+	zones := scaleway.AllZones
+	p.mu.RLock()
+	known := make([][]string, len(zones))
+	for i, zone := range zones {
+		for name := range p.available[zone] {
+			known[i] = append(known[i], name)
+		}
+	}
+	p.mu.RUnlock()
+
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(len(zones))
+	availMaps := make([]map[string]bool, len(zones))
+	for i, zone := range zones {
+		g.Go(func() error {
+			am, err := p.zoneAvailability(gctx, zone, known[i])
+			if err != nil {
+				return err
+			}
+			availMaps[i] = am
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return err
+	}
+	next := make(map[scw.Zone]map[string]bool, len(zones))
+	for i, zone := range zones {
+		next[zone] = availMaps[i]
+	}
+	p.mu.Lock()
+	p.available = next
+	p.mu.Unlock()
 	return nil
 }
