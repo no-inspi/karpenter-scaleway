@@ -68,6 +68,8 @@ boot.
 - **v0.4.10** — Kapsule never leaves an orphan Instance behind a failed
   Create; create circuit breaker, pool garbage collector and alerts. The API
   key now needs `InstancesFullAccess` and `BlockStorageFullAccess`.
+- **v0.4.11** — allocatable memory matches what Kapsule nodes really
+  allocate, and stock availability is refreshed every 5 minutes.
 - **Next** — automated real-cluster E2E tests in CI.
 
 See [CHANGELOG.md](CHANGELOG.md) for the full release notes.
@@ -115,7 +117,7 @@ walkthrough.
 ```sh
 helm install karpenter-scaleway \
   oci://rg.fr-par.scw.cloud/karpenter-scaleway/charts/karpenter-scaleway \
-  --version 0.4.10 \
+  --version 0.4.11 \
   --namespace karpenter --create-namespace \
   --set scaleway.accessKey=$SCW_ACCESS_KEY \
   --set scaleway.secretKey=$SCW_SECRET_KEY \

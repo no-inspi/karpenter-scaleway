@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.4.11] — 2026-12-04 (Kapsule allocatable, stock refresh)
+
 ### Added
 
 - Docs: `docs/operations/metrics.md` lists every `karpenter_scaleway_*`
