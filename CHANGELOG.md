@@ -12,6 +12,18 @@
 
 ### Fixed
 
+- Allocatable memory: the provider reported the nominal RAM minus 484Mi,
+  above what Kapsule nodes allocate (29942Mi on a PRO2-S, not 32284Mi). A
+  pod between the two values made Karpenter launch nodes in a loop that
+  kube-scheduler refused, until the creation circuit breaker opened. The
+  capacity now accounts for the memory the VM does not expose, and the
+  reservations match the Kapsule kubelet (200m CPU, 1124Mi memory).
+  Karpenter packs slightly fewer pods per node.
+- Stock availability is refreshed every 5 minutes instead of every 12
+  hours. A type in shortage when the controller started stayed masked for
+  12 hours after the stock came back, and a shortage that started after
+  the last refresh made Creates fail with `creation_error` until the
+  circuit breaker opened.
 - Chart: `helm upgrade --reuse-values` from 0.4.9 failed with "Rules are
   not valid": the `KarpenterScalewayPoolsStuckDeleting` threshold rendered
   empty, because `--reuse-values` keeps the previous chart's defaults. The

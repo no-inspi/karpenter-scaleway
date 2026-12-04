@@ -236,7 +236,7 @@ pkg/controllers/nodeclass/   ScalewayNodeClass reconciler + image cache
 pkg/scaleway/                Scaleway SDK client + interfaces (zone-agnostic)
 pkg/scheme/                  Centralized runtime.Scheme builder
 pkg/instancetype/            Embedded generated catalog + Filter
-pkg/pricing/                 Live pricing provider (12h refresh, baseline fallback)
+pkg/pricing/                 Live pricing (12h) and stock (5 min) refresh, baseline fallback
 pkg/metrics/                 Latency markers + provisioning histogram
 hack/                        Codegen / measurement scripts
 docs/                        Operator-facing documentation
