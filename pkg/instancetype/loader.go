@@ -64,34 +64,60 @@ func Lookup(name string) *cloudprovider.InstanceType {
 	return hydrateOne(t)
 }
 
-// Default node-level reservations applied to every instance type. Karpenter
-// computes Allocatable = Capacity - Overhead, so a zero overhead inflates
-// the schedulable surface and risks tight-limit workloads being evicted
-// when the kubelet + system daemons claim their share.
+// Node-level reservations applied to every instance type. Karpenter
+// computes Allocatable = Capacity - Overhead and bin-packs against it, so
+// an allocatable above the kubelet's makes Karpenter launch a node the pod
+// cannot land on, then launch another one for the same pod.
 //
-// These are conservative single-source-of-truth values for Kosmos
-// cloud-init worker nodes (Kapsule pools come with their own kubelet
-// reservations managed by the pool itself, but Karpenter binpacks against
-// the values we report here, so the same overhead is applied uniformly —
-// having Kapsule under-report its true allocatable is safer than over-
-// scheduling). Calibration source: kubelet defaults.
-//
-// Total ≈ 160m CPU + 484Mi memory. Sits inside the 150–300m / 256–512Mi
-// range from the finding. Per-family tuning is future work; one constant
-// is good enough until empirical pressure shows otherwise.
+// The values are the kubelet configuration of Kapsule pool nodes (read from
+// /configz on a Kubernetes 1.35 cluster, identical on every type):
+// kubeReserved 100m/512Mi, systemReserved 100m/512Mi, evictionHard
+// memory.available<100Mi, so 200m CPU and 1124Mi memory in total. Kosmos
+// cloud-init nodes reserve nothing, so the same values under-report their
+// allocatable, which is the safe direction.
 var (
 	defaultKubeReserved = corev1.ResourceList{
 		corev1.ResourceCPU:    resource.MustParse("100m"),
-		corev1.ResourceMemory: resource.MustParse("256Mi"),
+		corev1.ResourceMemory: resource.MustParse("512Mi"),
 	}
 	defaultSystemReserved = corev1.ResourceList{
-		corev1.ResourceCPU:    resource.MustParse("60m"),
-		corev1.ResourceMemory: resource.MustParse("128Mi"),
+		corev1.ResourceCPU:    resource.MustParse("100m"),
+		corev1.ResourceMemory: resource.MustParse("512Mi"),
 	}
 	defaultEvictionThreshold = corev1.ResourceList{
 		corev1.ResourceMemory: resource.MustParse("100Mi"),
 	}
 )
+
+// The VM exposes less memory than the server type's nominal RAM (the
+// firmware and the kernel keep their share before the kubelet sees it).
+// Measured node capacity against nominal RAM on Kapsule:
+//
+//	PRO2-XXS  8Gi → 7424Mi  (-768Mi)
+//	PRO2-XS  16Gi → 15475Mi (-909Mi)
+//	PRO2-S   32Gi → 31066Mi (-1702Mi)
+//	PRO2-M   64Gi → 62247Mi (-3289Mi, same on GP1-M)
+//
+// 5% of the nominal RAM plus 128Mi, never less than 768Mi, stays at or
+// above every measured loss and at most 116Mi above it.
+const (
+	vmMemoryLossPercent = 5
+	vmMemoryLossBase    = 128 << 20
+	vmMemoryLossMin     = 768 << 20
+)
+
+// vmMemoryBytes returns the memory capacity the kubelet will report for a
+// server type with the given nominal RAM.
+func vmMemoryBytes(nominal uint64) int64 {
+	loss := nominal*vmMemoryLossPercent/100 + vmMemoryLossBase
+	if loss < vmMemoryLossMin {
+		loss = vmMemoryLossMin
+	}
+	if loss >= nominal {
+		return 0
+	}
+	return int64(nominal - loss)
+}
 
 func hydrate(c *Catalog) []*cloudprovider.InstanceType {
 	out := make([]*cloudprovider.InstanceType, 0, len(c.Types))
@@ -116,7 +142,7 @@ func hydrate(c *Catalog) []*cloudprovider.InstanceType {
 			),
 			Capacity: corev1.ResourceList{
 				corev1.ResourceCPU:    *resource.NewMilliQuantity(t.CPUMillicores, resource.DecimalSI),
-				corev1.ResourceMemory: *resource.NewQuantity(int64(t.MemoryBytes), resource.BinarySI),
+				corev1.ResourceMemory: *resource.NewQuantity(vmMemoryBytes(t.MemoryBytes), resource.BinarySI),
 				corev1.ResourcePods:   *resource.NewQuantity(t.PodsPerNode, resource.DecimalSI),
 			},
 			Overhead: &cloudprovider.InstanceTypeOverhead{
