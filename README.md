@@ -1,5 +1,8 @@
 # karpenter-provider-scaleway
 
+Built and maintained by [Costlyst](https://costlyst.com), Kubernetes cost
+optimisation.
+
 A [Karpenter](https://karpenter.sh) cloudprovider for Scaleway-managed
 Kubernetes — one binary, one Helm chart, auto-detects the cluster type at
 boot.
@@ -76,29 +79,7 @@ See [CHANGELOG.md](CHANGELOG.md) for the full release notes.
 
 ## Architecture in 60 seconds
 
-```
-                                 ┌──────────────────────────┐
-                                 │  ScalewayNodeClass CRD   │
-                                 │  (zone, imageLabel, …)   │
-                                 └────────────┬─────────────┘
-                                              │ watch
-        ┌──────────────────────┐   ┌──────────┴──────────────┐
-        │   Karpenter core     │   │  NodeClass reconciler   │
-        │   (NodePool/Claim)   │   │  Marketplace round-trip │
-        └──────────┬───────────┘   └──────────┬──────────────┘
-                   │ create/delete/get/list             │ status
-                   ▼                                    ▼
-   ┌─────────────────────────────────────────────────────────────┐
-   │  pkg/cloudprovider thin wrapper (karpcp.CloudProvider)      │
-   └────────────────┬────────────────────────────────────────────┘
-                    │ delegates
-                    ▼
-   ┌──────────────────────────────────────────────────────────────┐
-   │  pkg/backend.Backend                                         │
-   │   ├─ pkg/backend/kapsule  ←─  Scaleway K8s pool API          │
-   │   └─ pkg/backend/kosmos   ←─  Scaleway Instance API + cloud-init │
-   └──────────────────────────────────────────────────────────────┘
-```
+![karpenter-scaleway architecture: Karpenter core calls the cloudprovider wrapper, which delegates to the Kapsule or Kosmos backend picked at boot; the NodeClass reconciler resolves images through the Marketplace API; instance types come from an embedded catalog refreshed from the Product Catalog API](docs/images/architecture.svg)
 
 The Backend resolved at boot is immutable for the lifetime of the process.
 Auto-detection reads `cluster.Type` from the Scaleway K8s API; the
